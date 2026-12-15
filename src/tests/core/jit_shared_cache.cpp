@@ -20,6 +20,11 @@
 #define JIT_SHARED_CACHE_ARM64_TESTS 1
 #include <sys/mman.h>
 #endif
+#if defined(JIT_SHARED_CACHE_ARM64_TESTS) && defined(__linux__)
+#include <spawn.h>
+#include <sys/wait.h>
+extern char** environ;
+#endif
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -508,7 +513,28 @@ TEST_CASE("Blocks out of a branch's reach link through veneers that follow their
     CHECK(CallFunctions(jit, env, CallerFuncBase, Functions, 16) == 2 * Functions);
 }
 
-TEST_CASE("Jits on one code cache take fastmem faults in each other's blocks", "[jit_shared_cache]") {
+constexpr const char* FastmemFaultTestName = "Jits on one code cache take fastmem faults in each other's blocks";
+
+TEST_CASE(FastmemFaultTestName, "[jit_shared_cache]") {
+#ifdef __linux__
+    constexpr const char* ChildVariable = "LICHII_JIT_SHARED_CACHE_FAULT_CHILD";
+    if (!std::getenv(ChildVariable)) {
+        // dynarmic installs its SIGSEGV handler once per process, and Catch replaces the process's
+        // handler around each test case: after another case made a JIT, the fault would reach
+        // Catch. Run this one in a fresh process, as jit_block_links does.
+        char* argv[] = {const_cast<char*>("/proc/self/exe"), const_cast<char*>(FastmemFaultTestName), nullptr};
+        REQUIRE(setenv(ChildVariable, "1", 1) == 0);
+        pid_t pid{};
+        const int spawned = posix_spawn(&pid, "/proc/self/exe", nullptr, nullptr, argv, environ);
+        unsetenv(ChildVariable);
+        REQUIRE(spawned == 0);
+        int status = 0;
+        REQUIRE(waitpid(pid, &status, 0) == pid);
+        REQUIRE(WIFEXITED(status));
+        REQUIRE(WEXITSTATUS(status) == 0);
+        return;
+    }
+#endif
     // A fastmem arena of 256 KiB whose upper half is not mapped: reads there fault, take the
     // callback and have their block compiled again without fastmem.
     constexpr size_t ArenaBits = 18;
