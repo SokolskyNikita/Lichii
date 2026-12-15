@@ -23,7 +23,7 @@
 #if defined(JIT_SHARED_CACHE_ARM64_TESTS) && defined(__linux__)
 #include <spawn.h>
 #include <sys/wait.h>
-extern char** environ;
+extern "C" char** environ;  // C linkage, as libc declares it (bionic in <unistd.h>)
 #endif
 
 #include <catch2/catch_test_macros.hpp>
