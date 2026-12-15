@@ -489,8 +489,8 @@ if (TARGET dynarmic::dynarmic)
         core/window_trace.cpp)
     target_link_libraries(tests PRIVATE dynarmic::dynarmic)
 
-    # The shared code cache is x64 only.
-    if (ARCHITECTURE_x86_64)
+    # The shared code cache is in the x64 and arm64 backends.
+    if (ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64)
         target_sources(tests PRIVATE core/jit_shared_cache.cpp)
         if (DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT)
             set_property(SOURCE core/jit_shared_cache.cpp APPEND PROPERTY

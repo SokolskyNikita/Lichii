@@ -31,7 +31,7 @@ namespace {
 std::array<Dynarmic::A64::UserConfig::Counters, Hardware::NUM_CPU_CORES> g_jit_counters{};
 // EDEN_NX2_STUTTER_TRACE: each core's counters already added to the stutter trace.
 std::array<Dynarmic::A64::UserConfig::Counters, Hardware::NUM_CPU_CORES> g_jit_traced{};
-#ifdef ARCHITECTURE_x86_64
+#if defined(ARCHITECTURE_x86_64) || defined(ARCHITECTURE_arm64)
 // A core sharing emitted code must refetch its cached code page after another core invalidates it.
 std::atomic<u64> g_code_invalidations{1};
 #endif
@@ -593,6 +593,16 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
             config.code_cache_size = std::uint32_t(1_GiB);
             m_cb->code_generation = &g_code_invalidations;
         }
+    }
+#elif defined(ARCHITECTURE_arm64)
+    // One code cache for all cores of the process, as on x86-64. 512 MiB of address space in four
+    // 128 MiB regions (a direct branch's reach), committed as used.
+    if (m_shared_code_cache && !config.enable_cycle_counting && page_table &&
+        !config.check_halt_on_memory_access &&
+        Settings::values.cpu_accuracy.GetValue() != Settings::CpuAccuracy::Paranoid) {
+        config.shared_code_cache = m_shared_code_cache;
+        config.code_cache_size = std::uint32_t(512_MiB);
+        m_cb->code_generation = &g_code_invalidations;
     }
 #endif
     m_jit.emplace(config);
