@@ -92,27 +92,33 @@ struct SharedCodeCache final {
 
     /// Builds the cache for the first Jit; later Jits must emulate the same process.
     void Attach(Member member, const UserConfig& jit_conf, A64AddressSpace::LookupBlock lookup_block) {
-        std::unique_lock lock{mutex};
-        if (!address_space) {
-            conf.emplace(jit_conf);
-            conf->shared_code_cache.reset();  // the cache must not own itself
-            address_space.emplace(*conf, lookup_block);
-            address_space->SetFastmemCallback([this](u64 host_pc) {
-                // Faults come from JIT code, which never runs while its thread holds `mutex`.
-                // A fault drops at most the one block it happened in. That block's code stays and stays correct
-                // (its fastmem accesses take the slow path), its links are gone, and slot_drops makes every
-                // Jit look the block up again, so no Jit has to be halted for it.
-                std::unique_lock fault_lock{mutex};
-                fault_count.fetch_add(1, std::memory_order_relaxed);
-                return address_space->HandleFastmemFault(host_pc);
-            });
-            address_space->SetBlockDroppedCallback([this](IR::LocationDescriptor descriptor) {
-                slot_drops[LookupCacheIndex(descriptor.Value())].fetch_add(1, std::memory_order_release);
-                drops.fetch_add(1, std::memory_order_release);
-            });
-        } else {
-            ASSERT(EmitSameCode(jit_conf, *conf));
+        {
+            // Not under `mutex`: making the address space registers it with the fault handler, whose
+            // lock the fault path holds while it takes `mutex`. A Jit uses the cache only after its own
+            // Attach, and a fault needs code, so nothing else reads `address_space` meanwhile.
+            std::scoped_lock init_lock{init_mutex};
+            if (!address_space) {
+                conf.emplace(jit_conf);
+                conf->shared_code_cache.reset();  // the cache must not own itself
+                address_space.emplace(*conf, lookup_block);
+                address_space->SetFastmemCallback([this](u64 host_pc) {
+                    // Faults come from JIT code, which never runs while its thread holds `mutex`.
+                    // A fault drops at most the one block it happened in. That block's code stays and stays correct
+                    // (its fastmem accesses take the slow path), its links are gone, and slot_drops makes every
+                    // Jit look the block up again, so no Jit has to be halted for it.
+                    std::unique_lock fault_lock{mutex};
+                    fault_count.fetch_add(1, std::memory_order_relaxed);
+                    return address_space->HandleFastmemFault(host_pc);
+                });
+                address_space->SetBlockDroppedCallback([this](IR::LocationDescriptor descriptor) {
+                    slot_drops[LookupCacheIndex(descriptor.Value())].fetch_add(1, std::memory_order_release);
+                    drops.fetch_add(1, std::memory_order_release);
+                });
+            } else {
+                ASSERT(EmitSameCode(jit_conf, *conf));
+            }
         }
+        std::unique_lock lock{mutex};
         members.push_back(member);
     }
 
@@ -224,6 +230,7 @@ struct SharedCodeCache final {
     }
 
     std::shared_mutex mutex;
+    std::mutex init_mutex;  ///< Attach's, while it makes the address space
     std::optional<UserConfig> conf;
     std::optional<A64AddressSpace> address_space;
     std::vector<Member> members;
