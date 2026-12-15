@@ -522,6 +522,10 @@ TEST_CASE(FastmemFaultTestName, "[jit_shared_cache]") {
 #ifdef __linux__
     constexpr const char* ChildVariable = "LICHII_JIT_SHARED_CACHE_FAULT_CHILD";
     if (!std::getenv(ChildVariable)) {
+        // Skipped here, not in the child: a run whose only case skips exits non-zero.
+        if (!A64::MakeSharedCodeCache()) {
+            SKIP("This build does not share executable memory");
+        }
         // dynarmic installs its SIGSEGV handler once per process, and Catch replaces the process's
         // handler around each test case: after another case made a JIT, the fault would reach
         // Catch. Run this one in a fresh process, as jit_block_links does.
