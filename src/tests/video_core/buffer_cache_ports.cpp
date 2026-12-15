@@ -355,6 +355,23 @@ struct OwedPolicy : Policy {
 
 using OwedCache = VideoCommon::BufferCache<OwedPolicy>;
 
+/// Records the copies of a read download posted to GPURender as RecordListPageCopiesDirect does.
+struct UnlentRuntime : Runtime {
+    template <typename Batch>
+    void RecordListPageCopiesDirect(const Batch& batch) {
+        for (const auto& copy : batch) {
+            CopyBuffer(copy.dst, *copy.src, std::span{&copy.region, 1}, true);
+        }
+    }
+};
+
+struct UnlentPolicy : Policy {
+    using Runtime = ::UnlentRuntime;
+    using Buffer = ::OwedBuffer;
+};
+
+using UnlentCache = VideoCommon::BufferCache<UnlentPolicy>;
+
 } // namespace
 
 namespace VideoCommon {
@@ -461,7 +478,7 @@ struct BufferCacheTestAccess {
         channel.compute_storage_write_marks[index] = write_mark;
     }
     static void NextFrame(Cache& cache) {
-        cache.native_indirect_uniforms_this_frame.clear();
+        cache.ResetNativeUniformUploadHistory();
     }
     static u32 CpuMarks(Cache& cache) {
         return cache.memory_tracker.cpu_marks;
@@ -699,9 +716,12 @@ VideoCommon::Nx2FastDraw::Delta Written(DAddr begin, DAddr end) {
 }
 
 /// Hands FinishRead to a buffer cache, as RasterizerVulkan does.
+template <typename C>
 class ReadRasterizer final : public VideoCore::RasterizerInterface {
 public:
-    explicit ReadRasterizer(Cache& cache_) : cache{cache_} {}
+    explicit ReadRasterizer(C& cache_) : cache{cache_} {}
+
+    std::function<void(DAddr, u64)> on_shader_invalidation;
 
     void FinishRead(DAddr addr, u64 size) override {
         cache.FinishReadDownloads(addr, size);
@@ -728,7 +748,11 @@ public:
     VideoCore::RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) override {
         return {addr, addr + size, true};
     }
-    void InvalidateRegion(DAddr, u64, VideoCommon::CacheType) override {}
+    void InvalidateRegion(DAddr addr, u64 size, VideoCommon::CacheType which) override {
+        if (on_shader_invalidation && which == VideoCommon::CacheType::ShaderCache) {
+            on_shader_invalidation(addr, size);
+        }
+    }
     void OnCacheInvalidation(DAddr, u64) override {}
     bool OnCPUWrite(DAddr, u64) override {
         return false;
@@ -748,7 +772,7 @@ public:
     void AccelerateInlineToMemory(GPUVAddr, size_t, std::span<const u8>) override {}
 
 private:
-    Cache& cache;
+    C& cache;
 };
 
 } // namespace
@@ -821,8 +845,10 @@ TEST_CASE("Storage binding cache preserves native and table size policies", "[bu
     REQUIRE(f.Bind(true, true, false, true).size == 8 << 20);
     REQUIRE(f.Bind(false, false, true).size == 80 << 20);
     f.Descriptor(base, 40 << 20);
+    // A written compute binding takes the size word too: Kirby Air Riders writes a 64 MiB page
+    // pool through one (#1693), and writes past an 8 MiB range are dropped.
     REQUIRE(f.Bind(false, true, false, true).size == 40 << 20);
-    REQUIRE(f.Bind(true, true, false, true).size == 8 << 20);
+    REQUIRE(f.Bind(true, true, false, true).size == 40 << 20);
     REQUIRE(f.Bind(false, true).size == 8 << 20);
     f.Descriptor(base, 100 << 20);
     REQUIRE(f.Bind(false, true, false, true).size == 8 << 20);
@@ -1138,9 +1164,10 @@ TEST_CASE("Native uniform uploads stop at holes and keep unaligned bank boundari
     f.device.Map(0x22000, 0x22000, 0x1000, f.asid);
     Access::NextFrame(*f.cache);
     Access::Uniform(*f.cache, channel, id, 0x20123, 0x10000);
-    REQUIRE(f.runtime.upload_bytes == 0x11edd);
+    REQUIRE(f.runtime.upload_bytes == 0x1edd + 0x10edd);
     REQUIRE(data[0x10122] == 0x6b);
-    REQUIRE(data[0x10123] == 0);
+    REQUIRE(data[0x10fff] == 0x6b);
+    REQUIRE(data[0x11000] == 0);
 }
 
 TEST_CASE("Downloads keep CPU writes collected and not yet applied", "[buffer_ports]") {
@@ -1768,6 +1795,46 @@ TEST_CASE("GPU writes to guest memory land the read downloads under them first",
     REQUIRE(f.bytes[0x10000] == 0x12);
     REQUIRE(f.bytes[0x10104] == 0x12);
     REQUIRE(f.bytes[0x10fff] == 0x12);
+}
+
+TEST_CASE("GPURender's writes don't wait for the read downloads it plays later",
+          "[buffer_ports]") {
+    BasicFixture<UnlentRuntime, UnlentCache> f;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    std::ranges::fill(Access::Get(*f.cache, id).bytes, 0x12);
+    Access::MarkWritten(*f.cache, id, 0x20000, 0x1000);
+    ReadRasterizer reads{*f.cache};
+    Tegra::MemoryManager gpu_memory{f.system, f.device, 32, 1ULL << 31, 16};
+    gpu_memory.BindRasterizer(&reads);
+    gpu_memory.Map(0x200000, 0x20000, 0x10000, Tegra::PTEKind::PITCH, true);
+    // The back posts a guest read's download behind a semaphore release GPURender hasn't played.
+    auto unlent = f.cache->PrepareUnlentReadDownload<Buffer*>(0x20000, 0x1000);
+    REQUIRE_FALSE(unlent.copies.empty());
+    REQUIRE(VideoCore::g_read_downloads != 0);
+    std::atomic<bool> written{};
+    std::thread render{[&] {
+        VideoCore::AsyncReadback::t_plays_read_downloads = true;
+        gpu_memory.Write<u32>(0x200100, 0xdeadbeef);
+        written = true;
+    }};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (!written && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    const bool released = written;
+    if (!released) {
+        unlent.pending->tick = ~u64{0};
+        unlent.pending->tick.notify_all();
+    }
+    render.join();
+    REQUIRE(released);
+    // Then it plays the download, which lands over the release as it would in stream order.
+    f.cache->PlayUnlentReadDownload(unlent);
+    f.cache->FinishReadDownloads(0x20000, 0x1000);
+    u32 value{};
+    std::memcpy(&value, f.bytes + 0x10100, sizeof(value));
+    REQUIRE(value == 0x12121212);
+    REQUIRE(VideoCore::g_read_downloads == 0);
 }
 
 TEST_CASE("Read downloads take again what a GPU write outside the cache's records changed",
@@ -3267,7 +3334,18 @@ TEST_CASE("A DMA copy names the destination ranges whose GPU-written bytes guest
     // A source only the CPU wrote: the destination's guest memory has its bytes at once.
     std::memset(f.bytes + 0x5000, 7, 0x20);
     f.cache->WriteMemory(0x15000, 0x20);
+    ReadRasterizer reads{*f.cache};
+    bool invalidated{};
+    reads.on_shader_invalidation = [&](DAddr address, u64 size) {
+        CHECK(address == 0x17000);
+        CHECK(size == 0x20);
+        CHECK(std::all_of(f.bytes + 0x7000, f.bytes + 0x7020, [](u8 b) { return b == 7; }));
+        invalidated = true;
+    };
+    f.memory->BindRasterizer(&reads);
+    SCOPE_EXIT { f.memory->BindRasterizer(&f.rasterizer); };
     REQUIRE(f.cache->DMACopy(0x105000, 0x107000, 0x20, &gpu_written));
+    REQUIRE(invalidated);
     REQUIRE(gpu_written.empty());
     REQUIRE(std::all_of(f.bytes + 0x7000, f.bytes + 0x7020, [](u8 b) { return b == 7; }));
 }

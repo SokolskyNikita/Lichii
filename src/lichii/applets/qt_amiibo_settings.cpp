@@ -21,19 +21,29 @@
 #endif
 #include "lichii/applets/qt_amiibo_settings.h"
 #include "lichii/main_window.h"
+#include "lichii/spotlight/theme.h"
 
 QtAmiiboSettingsDialog::QtAmiiboSettingsDialog(QWidget* parent,
                                                Core::Frontend::CabinetParameters parameters_,
                                                InputCommon::InputSubsystem* input_subsystem_,
                                                std::shared_ptr<Service::NFC::NfcDevice> nfp_device_)
-    : QDialog(parent), ui(std::make_unique<Ui::QtAmiiboSettingsDialog>()),
+    : Spotlight::Dialog(parent), ui(std::make_unique<Ui::QtAmiiboSettingsDialog>()),
       input_subsystem{input_subsystem_}, nfp_device{std::move(nfp_device_)},
       parameters(std::move(parameters_)) {
     ui->setupUi(this);
+    SetIcon(u"wave-sine", Spotlight::Color::Accent());
+    SetCardWidth(420);
+    for (auto* label : {ui->amiiboDataLabel, ui->gameDataLabel, ui->MountAmiiboGroup}) {
+        QFont font = Spotlight::Font(11, 600);
+        font.setCapitalization(QFont::AllUppercase);
+        font.setLetterSpacing(QFont::AbsoluteSpacing, 1);
+        label->setFont(font);
+    }
+    ui->amiiboDirectoryValue->addAction(
+        Spotlight::Icon(u"file", Spotlight::Color::TextSecondary(), 16),
+        QLineEdit::LeadingPosition);
 
     LoadInfo();
-
-    resize(0, 0);
 }
 
 QtAmiiboSettingsDialog::~QtAmiiboSettingsDialog() = default;
@@ -42,6 +52,7 @@ int QtAmiiboSettingsDialog::exec() {
     if (!is_initialized) {
         return QDialog::Rejected;
     }
+    setWindowFlag(Qt::FramelessWindowHint);
     return QDialog::exec();
 }
 
@@ -162,9 +173,15 @@ void QtAmiiboSettingsDialog::LoadAmiiboData() {
         ui->modificationDateValue->setDisabled(true);
     }
 
-    const auto amiibo_name = std::string(register_info.amiibo_name.data());
-    const auto owner_name =
-        Common::UTF16ToUTF8(register_info.mii_char_info.GetNickname().data.data());
+    // Fixed fields: a name of the field's full length has no NUL.
+    const auto& amiibo_name_raw = register_info.amiibo_name;
+    const auto amiibo_name = std::string(
+        amiibo_name_raw.begin(), std::find(amiibo_name_raw.begin(), amiibo_name_raw.end(), '\0'));
+    const auto nickname = register_info.mii_char_info.GetNickname().data;
+    const auto owner_name = Common::UTF16ToUTF8(std::u16string_view(
+        nickname.data(),
+        static_cast<std::size_t>(std::find(nickname.begin(), nickname.end(), u'\0') -
+                                 nickname.begin())));
     const auto creation_date =
         QDate(register_info.creation_date.year, register_info.creation_date.month,
               register_info.creation_date.day);
@@ -193,6 +210,7 @@ void QtAmiiboSettingsDialog::LoadAmiiboGameInfo() {
     if (application_result.IsFailure()) {
         ui->gameIdValue->setVisible(false);
         ui->gameIdLabel->setText(tr("No game data present"));
+        ui->gameIdLabel->setStyleSheet(QStringLiteral("font-weight: 400;"));
         return;
     }
 
@@ -231,17 +249,16 @@ void QtAmiiboSettingsDialog::SetGameDataName(u32 application_area_id) {
 void QtAmiiboSettingsDialog::SetSettingsDescription() {
     switch (parameters.mode) {
     case Service::NFP::CabinetMode::StartFormatter:
-        ui->cabinetActionDescriptionLabel->setText(
-            tr("The following amiibo data will be formatted:"));
+        SetSubtitle(tr("The following amiibo data will be formatted:"));
         break;
     case Service::NFP::CabinetMode::StartGameDataEraser:
-        ui->cabinetActionDescriptionLabel->setText(tr("The following game data will removed:"));
+        SetSubtitle(tr("The following game data will removed:"));
         break;
     case Service::NFP::CabinetMode::StartNicknameAndOwnerSettings:
-        ui->cabinetActionDescriptionLabel->setText(tr("Set nickname and owner:"));
+        SetSubtitle(tr("Set nickname and owner:"));
         break;
     case Service::NFP::CabinetMode::StartRestorer:
-        ui->cabinetActionDescriptionLabel->setText(tr("Do you wish to restore this amiibo?"));
+        SetSubtitle(tr("Do you wish to restore this amiibo?"));
         break;
     }
 }

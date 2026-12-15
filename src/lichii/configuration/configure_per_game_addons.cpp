@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <iterator>
 #include <memory>
 #include <utility>
 
@@ -14,10 +15,12 @@
 #include <QHash>
 #include <QHeaderView>
 #include <QMenu>
+#include <QMessageBox>
 #include <QSignalBlocker>
 #include <QStandardItemModel>
 #include <QStandardPaths>
 #include <QString>
+#include <QStyle>
 #include <QTimer>
 #include <QTreeView>
 
@@ -26,7 +29,6 @@
 #include "core/core.h"
 #include "core/file_sys/patch_manager.h"
 #include "core/loader/loader.h"
-#include "core/loader/nup.h"
 #include "frontend_common/mod_manager.h"
 #include "qt_common/abstract/frontend.h"
 #include "qt_common/config/uisettings.h"
@@ -75,8 +77,6 @@ ConfigurePerGameAddons::ConfigurePerGameAddons(Core::System& system_, QWidget* p
 
     connect(item_model, &QStandardItemModel::itemChanged, this,
             &ConfigurePerGameAddons::OnItemChanged);
-    connect(item_model, &QStandardItemModel::itemChanged,
-            [] { UISettings::values.is_game_list_reload_pending.exchange(true); });
 
     connect(ui->folder, &QAbstractButton::clicked, this, &ConfigurePerGameAddons::InstallModFolder);
     connect(ui->zip, &QAbstractButton::clicked, this, &ConfigurePerGameAddons::InstallModZip);
@@ -125,8 +125,27 @@ void ConfigurePerGameAddons::ApplyConfiguration() {
 
     disabled_addons = FileSys::StoredDisabledAddons(title_id, std::move(disabled_addons));
 
-    std::sort(disabled_addons.begin(), disabled_addons.end());
-    Settings::values.disabled_addons[title_id] = disabled_addons;
+    auto& stored = Settings::values.disabled_addons;
+    const auto previous = stored.find(title_id);
+    if (!show_installed_updates && previous != stored.end()) {
+        std::ranges::copy_if(previous->second, std::back_inserter(disabled_addons),
+                             [](std::string_view key) {
+                                 return key == "Update" || key == "Update (NAND)" ||
+                                        key == "Update (SDMC)" || key.starts_with("Update@");
+                             });
+    }
+    std::ranges::sort(disabled_addons);
+    disabled_addons.erase(std::unique(disabled_addons.begin(), disabled_addons.end()),
+                          disabled_addons.end());
+    if (previous == stored.end() ? !disabled_addons.empty()
+                                 : previous->second != disabled_addons) {
+        if (disabled_addons.empty()) {
+            stored.erase(previous);
+        } else {
+            stored[title_id] = std::move(disabled_addons);
+        }
+        UISettings::values.is_game_list_reload_pending = true;
+    }
     const QSignalBlocker block(item_model);
     for (const auto& row : list_items) {
         auto* const item = row.front();
@@ -180,8 +199,8 @@ void ConfigurePerGameAddons::InstallMods(const QStringList& mods) {
     }
 
     if (failed.empty()) {
-        QtCommon::Frontend::Information(tr("Mod Install Succeeded"),
-                                        tr("Successfully installed all mods."));
+        QtCommon::Frontend::Success(tr("Mod Install Succeeded"),
+                                    tr("Successfully installed all mods."));
 
         item_model->removeRows(0, item_model->rowCount());
         list_items.clear();
@@ -248,30 +267,36 @@ void ConfigurePerGameAddons::AddonDeleteRequested(QList<QModelIndex> selected) {
         return;
     }
 
-    const auto header = tr("You are about to delete the following installed mods:\n");
-    QString selected_str;
+    QStringList lines{tr("You are about to delete the following installed mods:\n").trimmed()};
     for (const QModelIndex& index : filtered) {
-        selected_str = selected_str % index.data().toString() % QStringLiteral("\n");
+        lines << index.data().toString();
     }
+    lines << tr("\nOnce deleted, these can NOT be recovered. Are you 100% sure "
+                "you want to delete them?")
+                 .trimmed();
 
-    const auto footer = tr("\nOnce deleted, these can NOT be recovered. Are you 100% sure "
-                           "you want to delete them?");
-
-    QString caption = header % selected_str % footer;
-
-    auto choice = QtCommon::Frontend::Warning(tr("Delete add-on(s)?"), caption,
-                                              QtCommon::Frontend::StandardButton::Yes |
-                                                  QtCommon::Frontend::StandardButton::No);
-
-    if (choice == QtCommon::Frontend::StandardButton::No)
+    QString text;
+    for (const auto& line : lines) {
+        text += QStringLiteral("<p style=\"margin-top:%1px; margin-bottom:0\">%2</p>")
+                    .arg(text.isEmpty() ? 0 : 7)
+                    .arg(line.toHtmlEscaped());
+    }
+    QMessageBox prompt(QMessageBox::Warning, tr("Delete add-on(s)?"), text,
+                       QMessageBox::Yes | QMessageBox::No, this);
+    prompt.setTextFormat(Qt::RichText);
+    auto* yes = prompt.button(QMessageBox::Yes);
+    yes->setProperty("kind", QStringLiteral("destructive"));
+    yes->style()->unpolish(yes);
+    yes->style()->polish(yes);
+    if (prompt.exec() != QMessageBox::Yes)
         return;
 
     for (const QModelIndex& index : filtered) {
         std::filesystem::remove_all(index.data(PATCH_LOCATION).toString().toStdString());
     }
 
-    QtCommon::Frontend::Information(tr("Successfully deleted"),
-                                    tr("Successfully deleted all selected mods."));
+    QtCommon::Frontend::Success(tr("Successfully deleted"),
+                                tr("Successfully deleted all selected mods."));
 
     item_model->removeRows(0, item_model->rowCount());
     list_items.clear();
@@ -336,11 +361,10 @@ void ConfigurePerGameAddons::LoadConfiguration() {
     if (!loader) {
         return;
     }
+    show_installed_updates = loader->BootsInstalledUpdate();
 
     FileSys::VirtualFile update_raw;
     loader->ReadUpdateRaw(update_raw);
-
-    const auto& disabled = Settings::values.disabled_addons[title_id];
 
     update_items.clear();
     list_items.clear();
@@ -350,21 +374,24 @@ void ConfigurePerGameAddons::LoadConfiguration() {
 
     bool has_enabled_update = false;
 
-    if (loader->GetFileType() == Loader::FileType::NUP) {
-        const auto& nup = static_cast<const Loader::AppLoader_NUP&>(*loader);
-        if (const auto version = nup.ReadContainerUpdateVersion()) {
-            auto* const name = new QStandardItem(tr("Update (NUP)"));
-            name->setToolTip(tr("This update is part of the NUP and cannot be disabled here."));
-            item_model->appendRow({name, new QStandardItem(QString::fromStdString(*version))});
-        }
+    if (const auto version = loader->ReadContainerUpdateVersion()) {
+        const auto format = QString::fromStdString(Loader::GetFileTypeString(loader->GetFileType()));
+        auto* const name = new QStandardItem(tr("Update (%1)").arg(format));
+        name->setData(static_cast<int>(FileSys::PatchType::Update), PATCH_TYPE);
+        name->setToolTip(tr("This update is part of the game file."));
+        item_model->appendRow({name, new QStandardItem(QString::fromStdString(*version))});
     }
 
     for (const auto& patch : patches) {
+        if (patch.type == FileSys::PatchType::Update && !show_installed_updates) {
+            continue;
+        }
         const auto name = QString::fromStdString(patch.name);
 
         auto* const first_item = new QStandardItem;
         first_item->setText(name);
         first_item->setCheckable(true);
+        first_item->setData(static_cast<int>(patch.type), PATCH_TYPE);
         if (!patch.description.empty()) {
             first_item->setToolTip(QString::fromStdString(patch.description));
         }
@@ -381,19 +408,7 @@ void ConfigurePerGameAddons::LoadConfiguration() {
             first_item->setData(QString::fromStdString(patch.location), PATCH_LOCATION);
         }
 
-        bool patch_disabled = false;
-        if (patch.off_by_default) {
-            patch_disabled = !patch.enabled;
-        } else if (is_external_update) {
-            std::string disabled_key = fmt::format("Update@{}", patch.numeric_version);
-            patch_disabled =
-                std::find(disabled.begin(), disabled.end(), disabled_key) != disabled.end();
-        } else {
-            patch_disabled =
-                std::find(disabled.begin(), disabled.end(), name.toStdString()) != disabled.end();
-        }
-
-        bool should_enable = !patch_disabled;
+        bool should_enable = patch.enabled;
 
         if (patch.type == FileSys::PatchType::Update) {
             if (should_enable) {

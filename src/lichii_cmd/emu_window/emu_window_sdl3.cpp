@@ -5,6 +5,7 @@
 // SPDX-FileCopyrightText: 2016 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstring>
 #include <cstdlib>
 #include <cstdio>
 #include <chrono>
@@ -25,6 +26,7 @@
 #include "input_common/drivers/mouse.h"
 #include "input_common/drivers/touch_screen.h"
 #include "input_common/main.h"
+#include "lichii_cmd/emu_window/display_target.h"
 #include "lichii_cmd/emu_window/emu_window_sdl3.h"
 #include "lichii_cmd/lichii_icon.h"
 
@@ -39,7 +41,13 @@ EmuWindow_SDL3::EmuWindow_SDL3(InputCommon::InputSubsystem* input_subsystem_, Co
     titlebar_timer = SDL_AddTimer(2000, [](void *userdata, SDL_TimerID, Uint32) -> Uint32 {
         auto* this_ = (EmuWindow_SDL3*)userdata;
         auto const results = this_->system.GetAndResetPerfStats();
-        auto* const title = new std::string(fmt::format("{} | {}-{} | FPS: {:.0f} ({:.0f}%)", Common::g_build_fullname, Common::g_scm_branch, Common::g_scm_desc, results.average_game_fps, results.emulation_speed * 100.0f));
+        static const std::string build =
+            Common::g_build_label[0] ? Common::g_build_label
+                                     : fmt::format("{} | {}-{}", Common::g_build_fullname,
+                                                   Common::g_scm_branch, Common::g_scm_desc);
+        auto* const title = new std::string(fmt::format("{} | FPS: {:.0f} ({:.0f}%)", build,
+                                                        results.average_game_fps,
+                                                        results.emulation_speed * 100.0f));
         // Timers run on their own thread and AppKit throws when a title is set off the main
         // thread: ApplyPendingTitle sets it from the main loop.
         delete this_->pending_title.exchange(title);
@@ -190,6 +198,111 @@ void EmuWindow_SDL3::ShowCursor(bool show_cursor) {
     } else {
         SDL_HideCursor();
     }
+}
+
+SDL_Window* EmuWindow_SDL3::CreateRenderWindow(const char* title, SDL_WindowFlags flags,
+                                               int display_index, bool fullscreen) {
+    if (Common::g_build_label[0]) {
+        title = Common::g_build_label;
+    }
+    int width = Layout::ScreenUndocked::Width;
+    int height = Layout::ScreenUndocked::Height;
+    if (display_index < 0) {
+        return SDL_CreateWindow(title, width, height, flags);
+    }
+    int display_count = 0;
+    SDL_DisplayID* displays = SDL_GetDisplays(&display_count);
+    SDL_DisplayID target = SDL_GetPrimaryDisplay();
+    if (::EmuWindow::DisplayTargetInRange(display_index, display_count)) {
+        target = displays[display_index];
+    } else {
+        LOG_WARNING(Frontend,
+                    "--display {} does not name a connected display ({} found); using the "
+                    "primary display",
+                    display_index, display_count);
+    }
+    SDL_free(displays);
+
+    // A display smaller than the default window (a small GamePad-sized screen, say) would
+    // otherwise hold a window that spills onto its neighbour. Shrink the window to the
+    // display's usable bounds, keeping its aspect ratio.
+    SDL_Rect usable{};
+    if (target != 0 && SDL_GetDisplayUsableBounds(target, &usable)) {
+        const auto fitted = ::EmuWindow::FitWindowToArea(width, height, usable.w, usable.h);
+        if (fitted.width != width || fitted.height != height) {
+            LOG_INFO(Frontend, "Display is smaller than the {}x{} window; using {}x{}", width,
+                     height, fitted.width, fitted.height);
+            width = fitted.width;
+            height = fitted.height;
+        }
+    }
+
+    const SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER,
+                          static_cast<Sint64>(flags));
+    if (target != 0) {
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER,
+                              SDL_WINDOWPOS_CENTERED_DISPLAY(target));
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER,
+                              SDL_WINDOWPOS_CENTERED_DISPLAY(target));
+    }
+    SDL_Window* window = SDL_CreateWindowWithProperties(props);
+    SDL_DestroyProperties(props);
+    if (window != nullptr && !SDL_SyncWindow(window)) {
+        // Fullscreen reads the display the window sits on, so say so if the placement is not
+        // settled yet.
+        LOG_WARNING(Frontend, "Timed out waiting for the window to settle: {}", SDL_GetError());
+    }
+    if (window != nullptr && target != 0 && usable.w > 0 && usable.h > 0) {
+        // The title bar and borders sit outside the client size. If they push the window past
+        // the display, shrink the client area by their size and centre it again.
+        int top = 0;
+        int left = 0;
+        int bottom = 0;
+        int right = 0;
+        if (SDL_GetWindowBordersSize(window, &top, &left, &bottom, &right)) {
+            const auto inner = ::EmuWindow::FitWindowToArea(
+                width, height, usable.w - left - right, usable.h - top - bottom);
+            const bool resize = inner.width != width || inner.height != height;
+            if (resize) {
+                SDL_SetWindowSize(window, inner.width, inner.height);
+                SDL_SyncWindow(window);
+            }
+            int client_x = 0;
+            int client_y = 0;
+            int client_w = 0;
+            int client_h = 0;
+            SDL_GetWindowPosition(window, &client_x, &client_y);
+            SDL_GetWindowSize(window, &client_w, &client_h);
+            // Centre the whole frame, not just the client area, so the title bar stays inside
+            // the display. A frame that already sits inside the usable bounds is left alone
+            // unless the window was just resized.
+            if (resize || !::EmuWindow::FrameInsideArea(usable.x, usable.y, usable.w, usable.h,
+                                                        client_x, client_y, client_w, client_h,
+                                                        top, left, bottom, right)) {
+                const auto origin = ::EmuWindow::CenterFrameInArea(
+                    usable.x, usable.y, usable.w, usable.h, client_w, client_h, top, left, bottom,
+                    right);
+                SDL_SetWindowPosition(window, origin.x, origin.y);
+                SDL_SyncWindow(window);
+            }
+        }
+    }
+    if (window != nullptr && !fullscreen) {
+        // Native Wayland does not let a toplevel window place itself: the compositor chooses the
+        // output for a windowed launch, whatever position was supplied.
+        const char* video_driver = SDL_GetCurrentVideoDriver();
+        if (video_driver != nullptr && std::strcmp(video_driver, "wayland") == 0) {
+            LOG_WARNING(Frontend,
+                        "--display {}: on native Wayland the compositor chooses the output for a "
+                        "windowed window, so the placement is not guaranteed",
+                        display_index);
+        }
+    }
+    return window;
 }
 
 void EmuWindow_SDL3::Fullscreen() {

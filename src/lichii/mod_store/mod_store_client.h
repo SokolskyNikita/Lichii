@@ -25,7 +25,6 @@ namespace ModStore {
 
 enum class ModType { Graphics, Fps, Cheats, Translation, Gameplay };
 enum class Sort { Updated, Name };
-enum class Source { Demo, Submission, GameBanana, GitHub };
 
 struct Game {
     QString title_id;
@@ -152,6 +151,8 @@ struct DownloadedFile {
     std::unique_ptr<QTemporaryFile> file;
     QByteArray sha256;
 };
+
+[[nodiscard]] bool IsInstallableArchive(const ExternalFile& file);
 
 class Client;
 

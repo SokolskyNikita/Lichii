@@ -28,6 +28,7 @@ add_library(
     assert.cpp
     assert.h
     atomic_ops.h
+    atomic_ref.h
     bit_field.h
     bit_util.h
     bounded_threadsafe_queue.h
@@ -112,6 +113,8 @@ add_library(
     ${CMAKE_CURRENT_BINARY_DIR}/scm_rev.cpp
     scm_rev.h
     scope_exit.h
+    sdl_audio_mutex.cpp
+    sdl_audio_mutex.h
     shutdown_progress.h
     spin_recursive_mutex.h
     scratch_buffer.h
@@ -143,6 +146,7 @@ add_library(
     adpf.cpp
     adpf.h
     thread_queue_list.h
+    thread_reservation.h
     thread_worker.h
     threadsafe_queue.h
     time_zone.cpp
@@ -171,6 +175,8 @@ add_library(
     nextendo.h
     nextendo_game_catalog.cpp
     nextendo_game_catalog.h
+    nextendo_switch2.cpp
+    nextendo_switch2.h
     npln_patch_catalog.cpp
     npln_patch_catalog.h
     npln_patch_manifest.cpp
@@ -274,6 +280,11 @@ else()
     target_link_libraries(common PUBLIC Boost::headers)
 endif()
 target_link_libraries(common PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+if (APPLE)
+    # device_power_state.cpp reads the battery through IOKit's power sources. Builds without Qt
+    # or SDL, such as the fuzzers, do not get IOKit from anywhere else.
+    target_link_libraries(common PRIVATE "-framework IOKit" "-framework CoreFoundation")
+endif()
 target_link_libraries(common PUBLIC Boost::filesystem Boost::context httplib::httplib nlohmann_json::nlohmann_json)
 
 if (lz4_ADDED)

@@ -35,6 +35,17 @@
 #include "video_core/host_shaders/fsr3_upscaler_shading_change_ldr_comp_spv.h"
 #include "video_core/host_shaders/fsr3_upscaler_shading_change_pyramid_ldr_comp_spv.h"
 #include "video_core/host_shaders/fsr3_upscaler_shading_change_pyramid_nowave_ldr_comp_spv.h"
+#include "video_core/host_shaders/fsr3_upscaler_accumulate_std_comp_spv.h"
+#include "video_core/host_shaders/fsr3_upscaler_accumulate_sharpen_std_comp_spv.h"
+#include "video_core/host_shaders/fsr3_upscaler_luma_instability_std_comp_spv.h"
+#include "video_core/host_shaders/fsr3_upscaler_luma_pyramid_std_comp_spv.h"
+#include "video_core/host_shaders/fsr3_upscaler_luma_pyramid_nowave_std_comp_spv.h"
+#include "video_core/host_shaders/fsr3_upscaler_prepare_inputs_std_comp_spv.h"
+#include "video_core/host_shaders/fsr3_upscaler_prepare_reactivity_std_comp_spv.h"
+#include "video_core/host_shaders/fsr3_upscaler_rcas_std_comp_spv.h"
+#include "video_core/host_shaders/fsr3_upscaler_shading_change_std_comp_spv.h"
+#include "video_core/host_shaders/fsr3_upscaler_shading_change_pyramid_std_comp_spv.h"
+#include "video_core/host_shaders/fsr3_upscaler_shading_change_pyramid_nowave_std_comp_spv.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_fsr3_upscaler.h"
@@ -306,6 +317,26 @@ Fsr3Upscaler::Fsr3Upscaler(const Device& device_, Scheduler& scheduler_,
         passes[PassRcas] = pass(RCAS, FSR3_UPSCALER_RCAS_LDR_COMP_SPV);
         return;
     }
+    if (profile == Profile::HdrStandardDepth) {
+        passes[PassPrepareInputs] = pass(PREPARE_INPUTS, FSR3_UPSCALER_PREPARE_INPUTS_STD_COMP_SPV);
+        passes[PassLumaPyramid] = pass(
+            LUMA_PYRAMID, quads ? std::span<const u32>(FSR3_UPSCALER_LUMA_PYRAMID_STD_COMP_SPV)
+                               : std::span<const u32>(FSR3_UPSCALER_LUMA_PYRAMID_NOWAVE_STD_COMP_SPV));
+        passes[PassShadingChangePyramid] = pass(
+            SHADING_CHANGE_PYRAMID,
+            quads ? std::span<const u32>(FSR3_UPSCALER_SHADING_CHANGE_PYRAMID_STD_COMP_SPV)
+                  : std::span<const u32>(FSR3_UPSCALER_SHADING_CHANGE_PYRAMID_NOWAVE_STD_COMP_SPV));
+        passes[PassShadingChange] = pass(SHADING_CHANGE, FSR3_UPSCALER_SHADING_CHANGE_STD_COMP_SPV);
+        passes[PassPrepareReactivity] =
+            pass(PREPARE_REACTIVITY, FSR3_UPSCALER_PREPARE_REACTIVITY_STD_COMP_SPV);
+        passes[PassLumaInstability] =
+            pass(LUMA_INSTABILITY, FSR3_UPSCALER_LUMA_INSTABILITY_STD_COMP_SPV);
+        passes[PassAccumulate] = pass(ACCUMULATE, FSR3_UPSCALER_ACCUMULATE_STD_COMP_SPV);
+        passes[PassAccumulateSharpen] =
+            pass(ACCUMULATE, FSR3_UPSCALER_ACCUMULATE_SHARPEN_STD_COMP_SPV);
+        passes[PassRcas] = pass(RCAS, FSR3_UPSCALER_RCAS_STD_COMP_SPV);
+        return;
+    }
     passes[PassPrepareInputs] = pass(PREPARE_INPUTS, FSR3_UPSCALER_PREPARE_INPUTS_COMP_SPV);
     passes[PassLumaPyramid] =
         pass(LUMA_PYRAMID, quads ? std::span<const u32>(FSR3_UPSCALER_LUMA_PYRAMID_COMP_SPV)
@@ -443,29 +474,35 @@ void Fsr3Upscaler::CreateResources(VkExtent2D render_size, VkExtent2D upscale_si
     default_reactive = CreateTexture(VK_FORMAT_R8_UNORM, rw, rh);
     unit_exposure = CreateTexture(VK_FORMAT_R32G32B32A32_SFLOAT, 1, 1);
     output = CreateTexture(VK_FORMAT_R16G16B16A16_SFLOAT, uw, uh);
-    render_extent = render_size;
+    max_render_extent = render_size;
     upscale_extent = upscale_size;
     first_execution = true;
     frame_parity = 0;
-    LOG_INFO(Render_Vulkan, "FSR 3.1 upscaler: {}x{} -> {}x{}", rw, rh, uw, uh);
+    LOG_INFO(Render_Vulkan, "FSR 3.1 upscaler: max {}x{} -> {}x{}", rw, rh, uw, uh);
 }
 
 void Fsr3Upscaler::Upscale(const Inputs& in) {
-    if (!output.image || in.render_size.width != render_extent.width ||
-        in.render_size.height != render_extent.height ||
-        in.upscale_size.width != upscale_extent.width ||
-        in.upscale_size.height != upscale_extent.height) {
+    const bool upscale_changed = !output.image || in.upscale_size.width != upscale_extent.width ||
+                                 in.upscale_size.height != upscale_extent.height;
+    const bool render_grew = in.render_size.width > max_render_extent.width ||
+                             in.render_size.height > max_render_extent.height;
+    if (upscale_changed || render_grew) {
         if (output.image) {
             scheduler.Finish(); // the old images may still be in use
         }
-        CreateResources(in.render_size, in.upscale_size);
+        const VkExtent2D alloc_render =
+            upscale_changed
+                ? in.render_size
+                : VkExtent2D{(std::max)(max_render_extent.width, in.render_size.width),
+                             (std::max)(max_render_extent.height, in.render_size.height)};
+        CreateResources(alloc_render, in.upscale_size);
     }
     const bool first = first_execution;
     const bool reset = in.reset || first;
     first_execution = false;
 
-    const s32 rw = static_cast<s32>(render_extent.width);
-    const s32 rh = static_cast<s32>(render_extent.height);
+    const s32 rw = static_cast<s32>(in.render_size.width);
+    const s32 rh = static_cast<s32>(in.render_size.height);
     const s32 uw = static_cast<s32>(upscale_extent.width);
     const s32 uh = static_cast<s32>(upscale_extent.height);
 
@@ -475,7 +512,8 @@ void Fsr3Upscaler::Upscale(const Inputs& in) {
     constants.previous_render_size = first ? constants.render_size : previous_render_size;
     constants.upscale_size = {uw, uh};
     constants.previous_upscale_size = first ? constants.upscale_size : previous_upscale_size;
-    constants.max_render_size = constants.render_size;
+    constants.max_render_size = {static_cast<s32>(max_render_extent.width),
+                                 static_cast<s32>(max_render_extent.height)};
     constants.max_upscale_size = constants.upscale_size;
     {
         const f32 near_plane = CAMERA_NEAR;
@@ -484,8 +522,8 @@ void Fsr3Upscaler::Upscale(const Inputs& in) {
         const f32 cot_half_fov = std::cos(0.5f * fov) / std::sin(0.5f * fov);
         constants.device_to_view_depth = {-1.0f * (0.0f + FLT_EPSILON), near_plane,
                                            1.0f / (cot_half_fov / aspect), 1.0f / cot_half_fov};
-        if (profile == Profile::OcarinaLdr) {
-            // Vulkan device depth is [0,1], despite the camera's GL [-1,1] clip projection.
+        if (profile != Profile::HdrReversedDepth) {
+            // Standard [0,1] device depth (Ocarina's camera has a GL [-1,1] clip projection).
             // z_view = near*far / (far - device_depth*(far-near)).
             constexpr f32 far_plane = 25000.0f;
             constants.device_to_view_depth[0] = far_plane / (far_plane - near_plane);
@@ -500,7 +538,7 @@ void Fsr3Upscaler::Upscale(const Inputs& in) {
     constants.downscale_factor = {static_cast<f32>(rw) / static_cast<f32>(uw),
                                   static_cast<f32>(rh) / static_cast<f32>(uh)};
     constants.motion_vector_jitter_cancellation = {0.0f, 0.0f};
-    const s32 phase_count = JitterPhaseCount(render_extent.width, upscale_extent.width);
+    const s32 phase_count = JitterPhaseCount(in.render_size.width, upscale_extent.width);
     if (reset || jitter_phase_count == 0.0f) {
         jitter_phase_count = static_cast<f32>(phase_count);
     } else if (static_cast<f32>(phase_count) > jitter_phase_count) {
@@ -525,16 +563,16 @@ void Fsr3Upscaler::Upscale(const Inputs& in) {
     previous_jitter = in.jitter;
 
     // ffxSpdSetup over the whole render area.
-    const u32 spd_groups_x = (render_extent.width - 1) / 64 + 1;
-    const u32 spd_groups_y = (render_extent.height - 1) / 64 + 1;
+    const u32 spd_groups_x = (in.render_size.width - 1) / 64 + 1;
+    const u32 spd_groups_y = (in.render_size.height - 1) / 64 + 1;
     const SpdConstants spd{
         .mips = static_cast<u32>((std::min)(
             std::floor(std::log2(static_cast<f32>(
-                (std::max)(render_extent.width, render_extent.height)))),
+                (std::max)(in.render_size.width, in.render_size.height)))),
             12.0f)),
         .num_work_groups = spd_groups_x * spd_groups_y,
         .work_group_offset = {0, 0},
-        .render_size = {render_extent.width, render_extent.height},
+        .render_size = {in.render_size.width, in.render_size.height},
     };
     RcasConstants rcas{};
     FSR::FsrRcasCon(rcas.config.data(), 2.0f - 2.0f * std::clamp(in.sharpness, 0.0f, 1.0f));
@@ -604,7 +642,7 @@ void Fsr3Upscaler::Upscale(const Inputs& in) {
     scheduler.RequestOutsideRenderPassOperationContext();
     scheduler.Record([initialize, clear_zero, clear_frame_info,
                       nearest_depth = *previous_nearest_depth.image,
-                      unit = *unit_exposure.image, first, standard_depth = profile == Profile::OcarinaLdr,
+                      unit = *unit_exposure.image, first, standard_depth = profile != Profile::HdrReversedDepth,
                       lut = *lanczos_lut.image,
                       lut_buffer = lut_upload ? lut_upload->buffer : VkBuffer{},
                       lut_offset = lut_upload ? lut_upload->offset : 0](vk::CommandBuffer cmdbuf) {

@@ -353,6 +353,40 @@ TEST_CASE("Fast draw takes the delta's ranges in use and clears it", "[fast_draw
     CHECK(out.num_device_writes == 0);
 }
 
+TEST_CASE("Fast draw tracks report writes without breaking unrelated draws", "[fast_draw]") {
+    DeltaFixture f;
+    f.Write(MAXWELL3D_REG_INDEX(tex_header.address_high), 0);
+    f.Write(MAXWELL3D_REG_INDEX(tex_header.address_low), 0x40000);
+    f.Write(MAXWELL3D_REG_INDEX(tex_header.limit), 7);
+
+    const auto report = [&](u32 address, bool short_query) {
+        f.Write(MAXWELL3D_REG_INDEX(report_semaphore.address_high), 0);
+        f.Write(MAXWELL3D_REG_INDEX(report_semaphore.address_low), address);
+        f.Write(MAXWELL3D_REG_INDEX(report_semaphore.payload), 1);
+        Maxwell3D::Regs::ReportSemaphore semaphore{};
+        semaphore.query.operation.Assign(Maxwell3D::Regs::ReportSemaphore::Operation::Release);
+        semaphore.query.short_query.Assign(short_query);
+        f.Write(MAXWELL3D_REG_INDEX(report_semaphore.query), semaphore.query.raw);
+    };
+
+    f.DrawArrays(0, 3);
+    const u64 serial = FastDraw::Serial();
+    FastDraw::g_delta = {};
+    report(0x30000, false);
+    report(0x31000, true);
+    CHECK(FastDraw::Serial() == serial);
+    REQUIRE(FastDraw::g_delta.num_writes == 2);
+    CHECK(FastDraw::g_delta.write_begin[0] == 0x30000);
+    CHECK(FastDraw::g_delta.write_end[0] == 0x30010);
+    CHECK(FastDraw::g_delta.write_begin[1] == 0x31000);
+    CHECK(FastDraw::g_delta.write_end[1] == 0x31004);
+    f.DrawArrays(3, 3);
+    CHECK(f.Reusable());
+
+    report(0x40020, false);
+    CHECK(FastDraw::Serial() != serial);
+}
+
 TEST_CASE("Fast draw breaks on state and texture headers", "[fast_draw]") {
     DeltaFixture f;
     f.Write(MAXWELL3D_REG_INDEX(tex_header.address_high), 0);
@@ -668,4 +702,61 @@ TEST_CASE("Unsplit callbacks end draw reuse before they execute", "[fast_draw][u
     REQUIRE(calls == 1);
     REQUIRE(inside != before);
     REQUIRE_FALSE(f.Reusable());
+}
+
+TEST_CASE("Fast draw keeps unread, front-only DMA and enabled dynamic state registers light",
+          "[fast_draw]") {
+    using Bit = FastDraw::DynamicStateBit;
+    DeltaFixture f;
+    const u8 previous = FastDraw::g_dynamic_state_mask.exchange(0);
+    SCOPE_EXIT { FastDraw::g_dynamic_state_mask.store(previous); };
+    const auto light = [&](u32 method) {
+        FastDraw::g_delta = {};
+        const u64 serial = FastDraw::Serial();
+        f.Write(method, f.Reg(method) + 1);
+        return FastDraw::Serial() == serial;
+    };
+
+    // Always light: MME DMA read registers, unread const_color_rendering, pipeline register_count.
+    constexpr u32 pipe_words = sizeof(Maxwell3D::Regs::Pipeline) / sizeof(u32);
+    constexpr u32 reg_count_word =
+        offsetof(Maxwell3D::Regs::Pipeline, register_count) / sizeof(u32);
+    constexpr u32 reserved1_word =
+        offsetof(Maxwell3D::Regs::Pipeline, reserved) / sizeof(u32) + 1;
+    constexpr u32 reserved2_word =
+        offsetof(Maxwell3D::Regs::Pipeline, reserved) / sizeof(u32) + 2;
+    CHECK(light(0x154));
+    CHECK(light(0x155));
+    CHECK(light(0x156));
+    CHECK(light(0x157));
+    CHECK(light(0x158));
+    CHECK(light(MAXWELL3D_REG_INDEX(const_color_rendering)));
+    CHECK(light(MAXWELL3D_REG_INDEX(pipelines) + 1 * pipe_words + reg_count_word));
+    CHECK(light(MAXWELL3D_REG_INDEX(pipelines) + 5 * pipe_words + reg_count_word));
+    CHECK(light(MAXWELL3D_REG_INDEX(pipelines) + 5 * pipe_words + reserved2_word));
+    // Actual shader address / enable words must still break.
+    CHECK_FALSE(light(MAXWELL3D_REG_INDEX(pipelines) + 5 * pipe_words + reserved1_word));
+
+    // Dynamic states stay breaking until their capability bit is enabled.
+    constexpr u32 vp_width = MAXWELL3D_REG_INDEX(viewports);
+    constexpr u32 vp_swizzle =
+        MAXWELL3D_REG_INDEX(viewport_transform) +
+        offsetof(Maxwell3D::Regs::ViewportTransform, swizzle) / sizeof(u32);
+    constexpr u32 cull_face = MAXWELL3D_REG_INDEX(gl_cull_face);
+    constexpr u32 rast_en = MAXWELL3D_REG_INDEX(rasterize_enable);
+    constexpr u32 blend_en = MAXWELL3D_REG_INDEX(blend.enable[0]);
+    CHECK_FALSE(light(vp_width));
+    CHECK_FALSE(light(cull_face));
+    CHECK_FALSE(light(rast_en));
+    CHECK_FALSE(light(blend_en));
+
+    FastDraw::g_dynamic_state_mask.store(Bit::Core | Bit::Ext1 | Bit::Ext2 | Bit::Ext3Blend);
+    CHECK(light(vp_width));
+    CHECK(light(ViewportScaleX));
+    CHECK_FALSE(light(vp_swizzle)); // swizzle is in FixedPipelineState
+    CHECK(light(cull_face));
+    CHECK(light(MAXWELL3D_REG_INDEX(gl_cull_test_enabled)));
+    CHECK(light(rast_en));
+    CHECK(light(blend_en));
+    CHECK(light(MAXWELL3D_REG_INDEX(blend_per_target[0].color_op)));
 }

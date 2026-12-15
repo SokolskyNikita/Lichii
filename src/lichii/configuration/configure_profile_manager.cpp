@@ -16,6 +16,10 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPainter>
+#include <QPainterPath>
+#include <QScreen>
+#include <QScrollArea>
 #include <QStandardItemModel>
 #include <QTreeView>
 #include <QtConcurrent/QtConcurrent>
@@ -32,9 +36,12 @@
 #include "core/core.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/filesystem/filesystem.h"
-#include "ui_configure_profile_manager.h"
 #include "lichii/configuration/configure_profile_manager.h"
+#include "lichii/spotlight/settings_page.h"
+#include "lichii/spotlight/theme.h"
+#include "lichii/spotlight/widgets.h"
 #include "lichii/util/limitable_input_dialog.h"
+#include "ui_configure_profile_manager.h"
 
 namespace {
 
@@ -56,13 +63,6 @@ QString GetAccountUsername(const Service::Account::ProfileManager& manager, Comm
     return QString::fromStdString(text);
 }
 
-QString FormatUserEntryText(const QString& username, Common::UUID uuid) {
-    return ConfigureProfileManager::tr("%1\n%2",
-                                       "%1 is the profile username, %2 is the formatted UUID (e.g. "
-                                       "00112233-4455-6677-8899-AABBCCDDEEFF))")
-        .arg(username, QString::fromStdString(uuid.FormattedString()));
-}
-
 QPixmap GetIcon(const Common::UUID& uuid) {
     QPixmap icon{GetImagePath(uuid)};
 
@@ -74,6 +74,67 @@ QPixmap GetIcon(const Common::UUID& uuid) {
 
     return icon.scaled(64, 64, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 }
+
+class ProfileButton final : public QAbstractButton {
+public:
+    explicit ProfileButton(bool rail_) : rail{rail_} {
+        setFocusPolicy(Qt::StrongFocus);
+        setCursor(Qt::PointingHandCursor);
+        setFixedHeight(rail ? 62 : 68);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setFont(Spotlight::Font(16, 600));
+    }
+
+    void SetProfile(const QStandardItem& item, bool current) {
+        setText(item.text());
+        setIcon(item.icon());
+        setCheckable(!rail);
+        setChecked(current);
+        setAccessibleName(rail ? tr("Switch user: %1").arg(text()) : text());
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        namespace Color = Spotlight::Color;
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        painter.setBrush(isChecked()    ? Color::AccentSoft()
+                         : underMouse() ? Color::RowHover()
+                                        : Qt::transparent);
+        painter.setPen(Spotlight::HasKeyboardFocus(this) ? QPen(Color::Accent(), 2) : Qt::NoPen);
+        painter.drawRoundedRect(rect().adjusted(1, 1, -1, -1), 12, 12);
+        const int size = rail ? 42 : 48;
+        const QRect avatar(rail ? 8 : 12, (height() - size) / 2, size, size);
+        QPainterPath crop;
+        crop.addEllipse(avatar);
+        painter.setClipPath(crop);
+        painter.drawPixmap(avatar, icon().pixmap(avatar.size(), devicePixelRatioF()));
+        painter.setClipping(false);
+        const int left = avatar.right() + 13;
+        const int space = width() - left - 40;
+        painter.setPen(Color::Text());
+        painter.drawText(QRect(left, rail ? 8 : 0, space, rail ? 24 : height()),
+                         Qt::AlignVCenter | Qt::AlignLeft,
+                         fontMetrics().elidedText(text(), Qt::ElideRight, space));
+        if (rail) {
+            painter.setPen(Color::TextSoft());
+            painter.setFont(Spotlight::Font(13, 400));
+            painter.drawText(
+                QRect(left, 32, space, 20), Qt::AlignVCenter | Qt::AlignLeft,
+                painter.fontMetrics().elidedText(tr("Switch user"), Qt::ElideRight, space));
+        }
+        if (rail || isChecked()) {
+            painter.drawPixmap(width() - 30, (height() - 18) / 2,
+                               Spotlight::IconPixmap(rail ? u"caret-down" : u"check-circle-fill",
+                                                     18, rail ? Color::TextSoft() : Color::Accent(),
+                                                     devicePixelRatioF()));
+        }
+    }
+
+private:
+    const bool rail;
+};
 
 } // Anonymous namespace
 
@@ -91,7 +152,6 @@ ConfigureProfileManager::ConfigureProfileManager(Core::System& system_, QWidget*
     tree_view->setSelectionBehavior(QHeaderView::SelectRows);
     tree_view->setVerticalScrollMode(QHeaderView::ScrollPerPixel);
     tree_view->setHorizontalScrollMode(QHeaderView::ScrollPerPixel);
-    tree_view->setSortingEnabled(true);
     tree_view->setEditTriggers(QHeaderView::NoEditTriggers);
     tree_view->setUniformRowHeights(true);
     tree_view->setIconSize({64, 64});
@@ -151,7 +211,9 @@ void ConfigureProfileManager::SetConfiguration() {
 }
 
 void ConfigureProfileManager::PopulateUserList() {
-    profile_manager.ResetUserSaveFile();
+    if (!system.IsPoweredOn()) {
+        profile_manager.ResetUserSaveFile();
+    }
     const auto& profiles = profile_manager.GetAllUsers();
     for (const auto& user : profiles) {
         Service::Account::ProfileBase profile{};
@@ -162,8 +224,8 @@ void ConfigureProfileManager::PopulateUserList() {
         const auto username = Common::StringFromFixedZeroTerminatedBuffer(
             reinterpret_cast<const char*>(profile.username.data()), profile.username.size());
 
-        list_items.push_back(QList<QStandardItem*>{new QStandardItem{
-            GetIcon(user), FormatUserEntryText(QString::fromStdString(username), user)}});
+        list_items.push_back(QList<QStandardItem*>{
+            new QStandardItem{GetIcon(user), QString::fromStdString(username)}});
     }
 
     for (const auto& item : list_items)
@@ -187,6 +249,93 @@ void ConfigureProfileManager::ApplyConfiguration() {
     if (!enabled) {
         return;
     }
+}
+
+QWidget* ConfigureProfileManager::CreateSwitcher(std::function<void()> manage) {
+    auto* button = new ProfileButton(true);
+    const auto refresh = [this, button] {
+        if (auto* item = item_model->item(Settings::values.current_user.GetValue())) {
+            button->SetProfile(*item, false);
+        }
+    };
+    connect(this, &ConfigureProfileManager::CurrentUserChanged, button, refresh);
+    connect(item_model, &QAbstractItemModel::dataChanged, button, refresh);
+    connect(item_model, &QAbstractItemModel::rowsRemoved, button, refresh);
+    refresh();
+    connect(button, &QAbstractButton::clicked, this, [this, button, manage = std::move(manage)] {
+        using namespace Spotlight;
+        auto* popup = new QWidget(button, Qt::Popup | Qt::FramelessWindowHint);
+        popup->setAttribute(Qt::WA_DeleteOnClose);
+        popup->setAttribute(Qt::WA_TranslucentBackground);
+        auto* outer = new QVBoxLayout(popup);
+        outer->setContentsMargins(0, 0, 0, 0);
+        auto* panel = new QWidget;
+        panel->setObjectName(QStringLiteral("profilePopover"));
+        panel->setStyleSheet(
+            QStringLiteral("QWidget#profilePopover { background: %1; "
+                           "border: 1px solid %2; border-radius: 18px; }")
+                .arg(CssColor(Color::DialogSolid()), CssColor(Color::StrokeSubtle())));
+        outer->addWidget(panel);
+        auto* panel_layout = new QVBoxLayout(panel);
+        panel_layout->setContentsMargins(22, 20, 22, 22);
+        panel_layout->setSpacing(12);
+        auto* heading = new QHBoxLayout;
+        auto* title = SettingsPage::Text(tr("Switch user"), 24);
+        title->setFont(DisplayFont(24));
+        heading->addWidget(title, 1);
+        auto* close = new CircleButton(QStringLiteral("x"), 32);
+        close->setAccessibleName(tr("Close"));
+        connect(close, &QAbstractButton::clicked, popup, &QWidget::close);
+        heading->addWidget(close);
+        panel_layout->addLayout(heading);
+        auto* scroll = new QScrollArea;
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        auto* list = new QWidget;
+        auto* users = new QVBoxLayout(list);
+        users->setContentsMargins(0, 0, 0, 0);
+        users->setSpacing(4);
+        scroll->setWidget(list);
+        scroll->viewport()->setAutoFillBackground(false);
+        list->setAutoFillBackground(false);
+        for (int row = 0; row < item_model->rowCount(); ++row) {
+            auto* entry = new ProfileButton(false);
+            entry->SetProfile(*item_model->item(row),
+                              row == Settings::values.current_user.GetValue());
+            connect(entry, &QAbstractButton::clicked, this, [this, popup, row] {
+                popup->close();
+                SelectUserAt(row);
+            });
+            users->addWidget(entry);
+        }
+        const QRect screen = button->screen()->availableGeometry();
+        scroll->setFixedHeight(std::min(list->minimumSizeHint().height(), screen.height() - 180));
+        panel_layout->addWidget(scroll);
+        auto* actions = new QHBoxLayout;
+        auto* add = new PillButton(tr("Add a profile"), QStringLiteral("plus"));
+        add->setEnabled(CanAddUser());
+        connect(add, &QAbstractButton::clicked, this, [this, popup] {
+            popup->close();
+            AddUser();
+        });
+        auto* profiles = SettingsPage::SectionLink(tr("Manage profiles"));
+        connect(profiles, &QAbstractButton::clicked, this, [popup, manage] {
+            popup->close();
+            manage();
+        });
+        actions->addWidget(add);
+        actions->addStretch();
+        actions->addWidget(profiles);
+        panel_layout->addLayout(actions);
+        popup->setMinimumWidth(380);
+        popup->adjustSize();
+        const QPoint anchor = button->mapToGlobal(QPoint(0, button->height()));
+        popup->move(std::min(anchor.x(), screen.right() - popup->width()),
+                    std::max(screen.top(), anchor.y() - popup->height()));
+        popup->show();
+    });
+    return button;
 }
 
 void ConfigureProfileManager::saveImage(QPixmap pixmap, Common::UUID uuid) {
@@ -249,6 +398,26 @@ void ConfigureProfileManager::SelectUser(const QModelIndex& index) {
         std::clamp<s32>(index.row(), 0, static_cast<s32>(profile_manager.GetUserCount() - 1));
 
     UpdateCurrentUser();
+    emit CurrentUserChanged();
+}
+
+bool ConfigureProfileManager::CanAddUser() const {
+    return ui->pm_add->isEnabled();
+}
+
+void ConfigureProfileManager::SelectUserAt(int row) {
+    tree_view->setCurrentIndex(item_model->index(row, 0));
+    SelectUser(item_model->index(row, 0));
+}
+
+void ConfigureProfileManager::EditUserAt(int row) {
+    tree_view->setCurrentIndex(item_model->index(row, 0));
+    EditUser();
+}
+
+void ConfigureProfileManager::ConfirmDeleteUserAt(int row) {
+    tree_view->setCurrentIndex(item_model->index(row, 0));
+    ConfirmDeleteUser();
 }
 
 void ConfigureProfileManager::AddUser() {
@@ -261,7 +430,7 @@ void ConfigureProfileManager::AddUser() {
 
         profile_manager.CreateNewUser(uuid, username.toStdString());
         profile_manager.WriteUserSaveFile();
-        item_model->appendRow(new QStandardItem{pixmap, FormatUserEntryText(username, uuid)});
+        item_model->appendRow(new QStandardItem{pixmap, username});
 
         saveImage(pixmap, uuid);
         UpdateCurrentUser();
@@ -290,7 +459,8 @@ void ConfigureProfileManager::EditUser() {
     std::ranges::copy_if(profile.username, std::back_inserter(username),
                          [](u8 byte) { return byte != 0; });
 
-    NewUserDialog* dialog = new NewUserDialog(uuid.value(), username, tr("Edit User"), this);
+    NewUserDialog* dialog = new NewUserDialog(uuid.value(), username, tr("Edit profile"), this);
+    connect(dialog, &NewUserDialog::deleteRequested, this, &ConfigureProfileManager::ConfirmDeleteUser);
 
     connect(dialog, &NewUserDialog::userAdded, this,
             [dialog, profile, user_idx, uuid, this](User user) mutable {
@@ -308,10 +478,7 @@ void ConfigureProfileManager::EditUser() {
                 profile_manager.SetProfileBase(uuid_val, profile);
                 profile_manager.WriteUserSaveFile();
 
-                item_model->setItem(
-                    user_idx, 0,
-                    new QStandardItem{pixmap, FormatUserEntryText(
-                                                  QString::fromStdString(username_std), uuid_val)});
+                item_model->setItem(user_idx, 0, new QStandardItem{pixmap, new_username});
 
                 saveImage(pixmap, uuid_val);
                 UpdateCurrentUser();
@@ -330,70 +497,41 @@ void ConfigureProfileManager::ConfirmDeleteUser() {
     ASSERT(uuid);
     const auto username = GetAccountUsername(profile_manager, *uuid);
 
-    confirm_dialog->SetInfo(username, *uuid, index);
+    confirm_dialog->SetInfo(username, index);
     confirm_dialog->show();
 }
 
 void ConfigureProfileManager::DeleteUser(const int index) {
-    if (Settings::values.current_user.GetValue() == tree_view->currentIndex().row()) {
-        Settings::values.current_user = 0;
-    }
-
-    const auto uuid = profile_manager.GetUser(index);
-    const auto account = uuid ? Common::Nextendo::LoadAccount(*uuid) : std::nullopt;
+    const int current = Settings::values.current_user.GetValue();
     if (!profile_manager.RemoveProfileAtIndex(index)) {
         return;
     }
-    if (account && !account->refresh_token.empty()) {
-        void(QtConcurrent::run([client_id = Settings::values.nextendo_client_id.GetValue(),
-                                token = account->refresh_token] {
-            Common::Nextendo::RevokeToken(client_id, token);
-        }));
-    }
 
+    Settings::values.current_user = current == index ? 0 : current - (current > index);
     profile_manager.WriteUserSaveFile();
     profile_manager.ResetUserSaveFile();
 
     UpdateCurrentUser();
 
-    item_model->removeRows(tree_view->currentIndex().row(), 1);
+    item_model->removeRows(index, 1);
     tree_view->clearSelection();
 }
 
 ConfigureProfileManagerDeleteDialog::ConfigureProfileManagerDeleteDialog(QWidget* parent)
-    : QDialog{parent} {
-    auto dialog_vbox_layout = new QVBoxLayout(this);
-    dialog_button_box =
-        new QDialogButtonBox(QDialogButtonBox::Yes | QDialogButtonBox::No, Qt::Horizontal, parent);
-    auto label_message =
-        new QLabel(tr("Delete this user? All of the user's save data will be deleted."), this);
-    label_info = new QLabel(this);
-    auto dialog_hbox_layout_widget = new QWidget(this);
-    auto dialog_hbox_layout = new QHBoxLayout(dialog_hbox_layout_widget);
-    icon_scene = new QGraphicsScene(0, 0, 64, 64, this);
-    auto icon_view = new QGraphicsView(icon_scene, this);
+    : Spotlight::Dialog{parent} {
+    SetIcon(QStringLiteral("warning-circle"), Spotlight::Color::Destructive());
+    SetSubtitle(tr("Every game save of this profile is deleted from this PC. This cannot be undone."));
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, this);
+    auto* delete_button = buttons->addButton(tr("Delete profile"), QDialogButtonBox::AcceptRole);
+    delete_button->setDefault(true);
+    auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSizeConstraint(QLayout::SetFixedSize);
+    layout->addWidget(buttons);
+    buttons->setMinimumWidth(370);
 
-    dialog_hbox_layout_widget->setLayout(dialog_hbox_layout);
-    icon_view->setMinimumSize(64, 64);
-    icon_view->setMaximumSize(64, 64);
-    icon_view->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    icon_view->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    icon_view->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-
-    this->setLayout(dialog_vbox_layout);
-    this->setWindowTitle(tr("Confirm Delete"));
-    this->setSizeGripEnabled(false);
-
-    dialog_vbox_layout->addWidget(label_message);
-    dialog_vbox_layout->addWidget(dialog_hbox_layout_widget);
-    dialog_vbox_layout->addWidget(dialog_button_box);
-    dialog_hbox_layout->addWidget(icon_view);
-    dialog_hbox_layout->addWidget(label_info);
-
-    setMinimumSize(380, 160);
-
-    connect(dialog_button_box, &QDialogButtonBox::rejected, this, [this]() { close(); });
-    connect(dialog_button_box, &QDialogButtonBox::accepted, this, [this]() {
+    connect(buttons, &QDialogButtonBox::rejected, this, [this]() { close(); });
+    connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
         close();
         emit deleteUser(m_index);
     });
@@ -401,12 +539,7 @@ ConfigureProfileManagerDeleteDialog::ConfigureProfileManagerDeleteDialog(QWidget
 
 ConfigureProfileManagerDeleteDialog::~ConfigureProfileManagerDeleteDialog() = default;
 
-void ConfigureProfileManagerDeleteDialog::SetInfo(const QString& username, const Common::UUID& uuid,
-                                                  int index) {
-    label_info->setText(
-        tr("Name: %1\nUUID: %2").arg(username, QString::fromStdString(uuid.FormattedString())));
-    icon_scene->clear();
-    icon_scene->addPixmap(GetIcon(uuid));
-
+void ConfigureProfileManagerDeleteDialog::SetInfo(const QString& username, int index) {
+    setWindowTitle(tr("Delete %1?").arg(username));
     m_index = index;
 }

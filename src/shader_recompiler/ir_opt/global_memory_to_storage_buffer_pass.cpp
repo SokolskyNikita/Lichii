@@ -480,14 +480,17 @@ std::optional<StorageBufferAddr> Track(const IR::Value& value, const Bias* bias,
         return storage_buffer;
     }};
     // A pointer loaded from memory is a new address, not an offset into the buffer that supplied
-    // it. Do not follow that load back to its own constant-buffer descriptor.
-    const auto stop_at_memory = [](IR::Value operand) {
-        if (!operand.IsImmediate() && IsGlobalMemory(*operand.InstRecursive())) {
+    // it. Do not follow that load back to its own constant-buffer descriptor. Nor follow a 1-bit
+    // value (a comparison, a select's condition): it decides which value the address takes, and a
+    // word it compares is no part of the address.
+    const auto stop_at_memory_or_bool = [](IR::Value operand) {
+        if (!operand.IsImmediate() && (IsGlobalMemory(*operand.InstRecursive()) ||
+                                       operand.Type() == IR::Type::U1)) {
             return IR::Value{u32{0}};
         }
         return operand;
     };
-    return BreadthFirstSearchPruned(value, pred, exhausted, stop_at_memory);
+    return BreadthFirstSearchPruned(value, pred, exhausted, stop_at_memory_or_bool);
 }
 
 /// Finds the one constant buffer word added directly into the low address, which is the base

@@ -35,6 +35,8 @@ add_library(qt_common STATIC
     game_list/model.h game_list/model.cpp
     game_list/worker.h game_list/worker.cpp
     game_list/patch_cache.h
+    game_list/scan_cache.h
+    game_list/scan_settings.h
     game_list/game_list_p.h
 
     qt_string_lookup.h
@@ -43,6 +45,7 @@ add_library(qt_common STATIC
     discord/discord.h
     render/context.h
     render/emu_thread.h render/emu_thread.cpp)
+set_target_properties(qt_common PROPERTIES AUTOGEN_ORIGIN_DEPENDS OFF)
 
 if (LICHII_TESTS)
     add_executable(game_list_patch_cache_tests
@@ -50,6 +53,29 @@ if (LICHII_TESTS)
     target_include_directories(game_list_patch_cache_tests PRIVATE ..)
     target_link_libraries(game_list_patch_cache_tests PRIVATE Qt6::Core)
     add_test(NAME game_list_patch_cache_tests COMMAND game_list_patch_cache_tests)
+
+    add_executable(game_list_scan_settings_tests
+        ../../tools/integration/game_list_scan_settings_test.cpp)
+    target_include_directories(game_list_scan_settings_tests PRIVATE ..)
+    add_test(NAME game_list_scan_settings_tests COMMAND game_list_scan_settings_tests)
+
+    add_executable(game_list_scan_cache_tests
+        ../../tools/integration/game_list_scan_cache_test.cpp)
+    target_include_directories(game_list_scan_cache_tests PRIVATE ..)
+    target_link_libraries(game_list_scan_cache_tests PRIVATE Qt6::Core)
+    add_test(NAME game_list_scan_cache_tests COMMAND game_list_scan_cache_tests)
+
+    add_executable(game_list_worker_tests
+        ../../tools/integration/game_list_worker_test.cpp)
+    target_include_directories(game_list_worker_tests PRIVATE ..)
+    target_link_libraries(game_list_worker_tests PRIVATE qt_common core frontend_common
+        video_core Qt6::Widgets zstd::zstd ${PLATFORM_LIBRARIES})
+    if (NOT MSVC)
+        target_compile_options(game_list_worker_tests PRIVATE
+            -Wno-unused-variable -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME game_list_worker_tests COMMAND game_list_worker_tests)
+    set_tests_properties(game_list_worker_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 
 if (UNIX)

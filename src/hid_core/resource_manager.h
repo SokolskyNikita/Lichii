@@ -38,6 +38,8 @@ class HidFirmwareSettings;
 class HomeButton;
 class Keyboard;
 class Mouse;
+class Jcms;
+class Nmouse;
 class NPad;
 class Palma;
 class SevenSixAxis;
@@ -71,6 +73,8 @@ public:
     std::shared_ptr<HomeButton> GetHomeButton() const;
     std::shared_ptr<Keyboard> GetKeyboard() const;
     std::shared_ptr<Mouse> GetMouse() const;
+    std::shared_ptr<Nmouse> GetNmouse() const;
+    std::shared_ptr<Jcms> GetJcms() const;
     std::shared_ptr<NPad> GetNpad() const;
     std::shared_ptr<Palma> GetPalma() const;
     std::shared_ptr<SevenSixAxis> GetSevenSixAxis() const;
@@ -104,12 +108,15 @@ public:
     Result GetVibrationDeviceInfo(Core::HID::VibrationDeviceInfo& device_info,
                                   const Core::HID::VibrationDeviceHandle& handle);
     Result SendVibrationValue(u64 aruid, const Core::HID::VibrationDeviceHandle& handle,
-                              const Core::HID::VibrationValue& value);
+                              const Core::HID::VibrationValue& value, bool nx2_mode2 = false);
 
     Result GetTouchScreenFirmwareVersion(Core::HID::FirmwareVersion& firmware) const;
 
     void UpdateControllers(std::chrono::nanoseconds ns_late);
     void UpdateNpad(std::chrono::nanoseconds ns_late);
+    /// One npad update that writes the current pad state without the turbo and forced-motion
+    /// step. The debug server's frame-step input calls it right after each present's count.
+    void PublishNpad();
     void UpdateMouseKeyboard(std::chrono::nanoseconds ns_late);
     void UpdateMotion(std::chrono::nanoseconds ns_late);
 
@@ -140,6 +147,8 @@ private:
     std::shared_ptr<HomeButton> home_button{nullptr};
     std::shared_ptr<Keyboard> keyboard{nullptr};
     std::shared_ptr<Mouse> mouse{nullptr};
+    std::shared_ptr<Nmouse> nmouse{nullptr};
+    std::shared_ptr<Jcms> jcms{nullptr};
     std::shared_ptr<NPad> npad{nullptr};
     std::shared_ptr<Palma> palma{nullptr};
     std::shared_ptr<SevenSixAxis> seven_six_axis{nullptr};

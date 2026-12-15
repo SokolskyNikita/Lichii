@@ -1035,7 +1035,7 @@ Result KProcess::Run(KernelCore& kernel, s32 priority, size_t stack_size) {
     if (kernel.System().DebuggerEnabled()) {
         LOG_INFO(Debug_GDBStub,
                  "GDB stub enabled; suspending guest process until a debugger continues execution on port {}",
-                 Settings::values.gdbstub_port.GetValue());
+                 Settings::GdbStubPort());
         main_thread->RequestSuspend(kernel, SuspendType::Debug);
     }
 
@@ -1291,7 +1291,12 @@ Result KProcess::LoadFromMetadata(KernelCore& kernel, const FileSys::ProgramMeta
 }
 
 void KProcess::LoadModule(KernelCore& kernel, CodeSet code_set, KProcessAddress base_addr) {
+    // An empty segment has no pages to protect: the kernel's loader skips it too (Atmosphere's
+    // KInitialProcessReader::SetMemoryPermissions), where this would ask for an empty range.
     const auto ReprotectSegment = [&](const CodeSet::Segment& segment, Svc::MemoryPermission permission) {
+        if (segment.size == 0) {
+            return;
+        }
         m_page_table.SetProcessMemoryPermission(segment.addr + base_addr, segment.size, permission);
     };
 
@@ -1355,10 +1360,17 @@ void KProcess::InitializeInterfaces(KernelCore& kernel) {
     } else
 #endif
         if (this->Is64Bit()) {
+        // One JIT code cache for all cores; MakeJit falls back to a cache per core where it can't.
+        std::shared_ptr<Dynarmic::A64::SharedCodeCache> code_cache;
+#ifdef ARCHITECTURE_x86_64
+        if (kernel.IsMulticore()) {
+            code_cache = Dynarmic::A64::MakeSharedCodeCache();
+        }
+#endif
         for (size_t i = 0; i < Core::Hardware::NUM_CPU_CORES; i++) {
             m_arm_interfaces[i] = std::make_unique<Core::ArmDynarmic64>(
                 kernel.System(), kernel.IsMulticore(), this,
-                static_cast<Core::DynarmicExclusiveMonitor&>(*m_exclusive_monitor), i);
+                static_cast<Core::DynarmicExclusiveMonitor&>(*m_exclusive_monitor), i, code_cache);
         }
     } else {
         for (size_t i = 0; i < Core::Hardware::NUM_CPU_CORES; i++) {

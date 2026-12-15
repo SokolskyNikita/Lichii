@@ -36,10 +36,13 @@ submission page has the full description and author terms.
 The title-to-hub map lives in `import_gamebanana.py`. Add only confirmed
 title and platform matches. The Breath of the Wild entry uses Switch hub
 `6386`, not Wii U hub `5866`. Shared hubs do not establish compatibility for
-another edition. The shared Kirby and the Forgotten Land hub imports only to
-the Switch 1 title. It takes files uploaded before August 27, 2025 UTC, or
-files whose listing or file metadata explicitly identifies Switch 1 or
-`01004D300C5AE000`. Conflicting Switch 2 labels disqualify the listing or file.
+another edition. For Kirby and the Forgotten Land, the Switch 1 title takes
+files uploaded before August 27, 2025 UTC, or files whose listing or file
+metadata explicitly identifies Switch 1 or `01004D300C5AE000`. Conflicting
+Switch 2 labels disqualify the listing or file. The Switch 2 Edition takes
+only submissions named for Switch 2 with no conflicting Switch 1 listing
+labels, and excludes files labeled Switch 1. A mixed-edition submission
+without a Switch 2 title label is not imported for Switch 2.
 Pokémon Legends: Z-A is mapped only to its canonical Switch title ID. No
 Switch 2 Xenoblade title is mapped.
 
@@ -51,8 +54,9 @@ for the recorded `Retry-After` deadline before rerunning online. If no usable
 deadline was sent, the cooldown is one hour. Do not switch endpoints or routes
 to get around a block. The importer skips a profile if its response is empty
 or identifies itself as the ordinary public submission page. It does not read
-listing data from HTML. Unexpected HTML, login, and challenge pages stop the
-run.
+listing data from HTML. A profile response mislabeled `text/html` is accepted
+only if the body is JSON and its submission ID and canonical URL match the
+requested profile. Unexpected HTML, login, and challenge pages stop the run.
 
 Pass `--offline` with the same scratch root and feed limit to stage only the
 listings already cached after an interrupted run. This makes no network
@@ -97,16 +101,22 @@ files remain unverified unless exact compatibility is established.
 Review the staged JSON before uploading it. If you confirm that an archive
 contains independent components the client cannot select, add
 `"ambiguous_layout": true` to that file object in `games[].mods[].files[]`.
-The file stays link-only even if it has a SHA-256. Do not infer the marker from
-a name, a missing hash, or a failed download. The importer does not set it.
+Current desktops list the mods inside and let the player choose; the marker
+tells them to expect that choice. Do not infer the marker from a name, a
+missing hash, or a failed download. The importer does not set it.
 
-Leave the field out of routine re-imports. The server preserves a marker for
-the same file ID in the same mod. To clear a block after re-review, publish
-`"ambiguous_layout": false` on that file. The marker does not affect other
-files in the listing.
+Mark a file `"unsupported_layout": true` when review shows that it holds no
+`exefs`, `romfs` or `cheats` folders for the title, such as source code, PC-only
+releases or modding templates. The installable view drops it, and a listing with
+no other file disappears from current desktops.
 
-Deploy a server binary that supports `ambiguous_layout` before uploading a
-manifest with the field. Publish known blocks before releasing clients that
+Leave these fields out of routine re-imports. The server preserves a marker for
+the same file ID in the same mod, and the metadata refresh keeps them for files
+that are still current. To clear a marker after re-review, publish `false` for
+it on that file. A marker does not affect other files in the listing.
+
+Deploy a server binary that supports these markers before uploading a
+manifest with them. Publish known blocks before releasing clients that
 allow installs without a catalog hash. Only the server operator runs this
 command, from the mod-store Compose directory on the deployment host:
 

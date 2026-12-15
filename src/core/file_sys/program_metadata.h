@@ -3,6 +3,8 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
+#include <optional>
 #include <vector>
 
 #include "common/bit_field.h"
@@ -48,6 +50,11 @@ class ProgramMetadata {
 public:
     using KernelCapabilityDescriptors = std::vector<u32>;
 
+    /// The most kernel capability bytes Load accepts. Atmosphere's loader reads a whole NPDM into
+    /// a 0x8000-byte buffer and refuses a larger one (stratosphere/loader/source/ldr_meta.cpp,
+    /// MetaCacheBufferSize), so no NPDM it loads holds more; real ones hold a few hundred bytes.
+    static constexpr std::size_t MaxKernelCapabilityBytes = 0x8000;
+
     ProgramMetadata();
     ~ProgramMetadata();
 
@@ -60,6 +67,7 @@ public:
     /// Gets a default ProgramMetadata configuration, should only be used for homebrew formats where
     /// we do not have an NPDM file
     static ProgramMetadata GetDefault();
+    static std::optional<u64> ReadSwitch2ProgramId(const VirtualDir& exefs);
 
     Loader::ResultStatus Load(VirtualFile file);
     Loader::ResultStatus Reload(VirtualFile file);

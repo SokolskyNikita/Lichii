@@ -531,6 +531,8 @@
     <string name="custom_cpu_ticks">Custom CPU Ticks</string>
     <string name="custom_cpu_ticks_description">Set a custom value of CPU ticks. Higher values can increase performance, but may also cause the game to freeze. A range of 77–21000 is recommended.</string>
     <string name="cpu_ticks">Ticks</string>
+    <string name="yield_backoff">Back off spinning threads</string>
+    <string name="yield_backoff_description">When a game thread keeps yielding with nothing else to run, briefly gives its host CPU core away instead of spinning. Saves CPU time and power, but on devices that lower their clocks with the load it can cost some frame pacing.</string>
     <string name="memory_layout">Memory Layout</string>
     <string name="memory_layout_description">(EXPERIMENTAL) Change the emulated memory layout. This setting will not increase performance, but may help with games utilizing high resolutions via mods. Do not use on phones with 8GB of RAM or less. Only works on the Dynarmic (JIT) backend.</string>
 
@@ -545,6 +547,7 @@
 
     <!-- Graphics settings strings -->
     <string name="renderer_resolution">Resolution (Handheld/Docked)</string>
+    <string name="renderer_resolution_locked">Resolution: Locked to 1x so turf points and the special gauge count correctly.</string>
     <string name="renderer_vsync">VSync mode</string>
     <string name="renderer_scaling_filter">Window adapting filter</string>
     <string name="fsr_sharpness">FSR/SGSR sharpness</string>
@@ -1199,6 +1202,7 @@
     <string name="ratio_force_four_three" translatable="false">4:3</string>
     <string name="ratio_force_twenty_one_nine" translatable="false">21:9</string>
     <string name="ratio_force_sixteen_ten" translatable="false">16:10</string>
+    <string name="ratio_force_thirty_two_nine" translatable="false">32:9</string>
     <string name="ratio_stretch">Stretch to window</string>
 
     <!-- CPU Backend -->

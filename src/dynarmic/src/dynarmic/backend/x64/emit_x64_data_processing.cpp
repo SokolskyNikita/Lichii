@@ -1225,12 +1225,15 @@ void EmitX64::EmitUnsignedDiv64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitSignedDiv32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.ScratchGpr(code, HostLoc::RAX);
     ctx.reg_alloc.ScratchGpr(code, HostLoc::RDX);
-    ctx.reg_alloc.UseScratch(code, args[0], HostLoc::RAX);
+    const Xbyak::Reg32 dividend = ctx.reg_alloc.UseGpr(code, args[0]).cvt32();
     auto const divisor = ctx.reg_alloc.UseGpr(code, args[1]).cvt32();
     Xbyak::Label end, ok;
+    code.xor_(eax, eax);
     code.test(divisor, divisor);
     code.jz(end, code.T_NEAR);
+    code.mov(eax, dividend);
     code.cmp(divisor, u32(-1)); // is sign extended
     code.jne(ok, code.T_NEAR);
     code.cmp(eax, u32(1ULL << 31));
@@ -1541,6 +1544,17 @@ void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.DefineValue(code, inst, args[0]);
         return;
     }
+    if (!args[0].IsImmediate() && args[0].IsInXmm(ctx.reg_alloc) &&
+        code.HasHostFeature(HostFeature::SSE41)) {
+        const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vinsertps(result, result, result, 0x0E);
+        } else {
+            code.insertps(result, result, 0x0E);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(code, args[0]);
     code.mov(result.cvt32(), result.cvt32());  // x64 zeros upper 32 bits on a 32-bit move
     ctx.reg_alloc.DefineValue(code, inst, result);
@@ -1553,6 +1567,10 @@ void EmitX64::EmitZeroExtendLongToQuad(EmitContext& ctx, IR::Inst* inst) {
         const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
         code.movq(result, source);
         ctx.reg_alloc.DefineValue(code, inst, result);
+    } else if (!args[0].IsImmediate() && args[0].IsInXmm(ctx.reg_alloc) &&
+               args[0].GetInst()->GetOpcode() == IR::Opcode::ZeroExtendWordToLong &&
+               code.HasHostFeature(HostFeature::SSE41)) {
+        ctx.reg_alloc.DefineValue(code, inst, args[0]);
     } else {
         const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
         code.movq(result, result);

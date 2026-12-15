@@ -27,8 +27,8 @@ namespace {
 constexpr u32 LaunchParameterAccountPreselectedUserMagic = 0xC79497CA;
 
 struct LaunchParameterAccountPreselectedUser {
-    u32 magic;
-    u32 is_account_selected;
+    u32_le magic;
+    u32_le is_account_selected;
     Common::UUID current_user;
     INSERT_PADDING_BYTES(0x70);
 };
@@ -231,6 +231,19 @@ void PushInShowSoftwareKeyboard(Core::System& system, AppletStorageChannel& chan
 AppletManager::AppletManager(Core::System& system) : m_system(system) {}
 AppletManager::~AppletManager() = default;
 
+std::optional<Common::UUID> ReadPreselectedUser(std::span<const u8> parameter) {
+    if (parameter.size() != sizeof(LaunchParameterAccountPreselectedUser)) {
+        return std::nullopt;
+    }
+    LaunchParameterAccountPreselectedUser user{};
+    std::memcpy(&user, parameter.data(), sizeof(user));
+    if (user.magic != LaunchParameterAccountPreselectedUserMagic ||
+        user.is_account_selected != 1 || !user.current_user.IsValid()) {
+        return std::nullopt;
+    }
+    return user.current_user;
+}
+
 void AppletManager::CreateAndInsertByFrontendAppletParameters(
     std::unique_ptr<Process> process, const FrontendAppletParameters& params) {
     {
@@ -328,21 +341,23 @@ void AppletManager::SetWindowSystem(WindowSystem* window_system) {
 
     // TODO: Read whether we need a preselected user from NACP?
     // TODO: This can be done quite easily from loader
-    if (!native_home) {
-        LaunchParameterAccountPreselectedUser lp{};
+    if (!params.preselected_user_parameters.empty()) {
+        applet->preselected_user_launch_parameter = params.preselected_user_parameters;
+    } else if (!native_home) {
+        if (const auto uuid = m_system.GetProfileManager().GetCurrentUser();
+            uuid.has_value() && uuid->IsValid()) {
+            LaunchParameterAccountPreselectedUser lp{};
+            lp.magic = LaunchParameterAccountPreselectedUserMagic;
+            lp.is_account_selected = 1;
+            lp.current_user = *uuid;
 
-        lp.magic = LaunchParameterAccountPreselectedUserMagic;
-        lp.is_account_selected = 1;
+            std::vector<u8> buffer(sizeof(LaunchParameterAccountPreselectedUser));
+            std::memcpy(buffer.data(), &lp, buffer.size());
 
-        Account::ProfileManager profile_manager{};
-        const auto uuid = profile_manager.GetUser(static_cast<s32>(Settings::values.current_user));
-        ASSERT(uuid.has_value() && uuid->IsValid());
-        lp.current_user = *uuid;
-
-        std::vector<u8> buffer(sizeof(LaunchParameterAccountPreselectedUser));
-        std::memcpy(buffer.data(), &lp, buffer.size());
-
-        applet->preselected_user_launch_parameter.push_back(std::move(buffer));
+            applet->preselected_user_launch_parameter.push_back(std::move(buffer));
+        } else {
+            ASSERT(m_system.GetProfileManager().IsScratch());
+        }
     }
 
     // Starting from frontend, some applets require input data.

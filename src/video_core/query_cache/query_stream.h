@@ -5,7 +5,6 @@
 
 #pragma once
 
-#include <deque>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -15,6 +14,7 @@
 #include "common/common_types.h"
 #include "video_core/query_cache/bank_base.h"
 #include "video_core/query_cache/query_base.h"
+#include "video_core/query_cache/stable_slots.h"
 
 namespace VideoCommon {
 
@@ -104,6 +104,10 @@ public:
         accumulation_value = new_value;
     }
 
+    [[nodiscard]] bool CounterMatches(bool enabled) const noexcept {
+        return tracks_counter_state && counter_started == enabled;
+    }
+
 protected:
     void MakeDependent(StreamerInterface* depend_on) {
         dependence_mask |= 1ULL << depend_on->id;
@@ -115,6 +119,8 @@ protected:
     u64 dependent_mask;
     u64 amend_value{};
     u64 accumulation_value{};
+    bool tracks_counter_state{};
+    bool counter_started{};
 };
 
 template <typename QueryType>
@@ -176,7 +182,8 @@ protected:
     }
 
     std::mutex guard;
-    std::deque<QueryType> slot_queries;
+    /// Read by id on the fencing thread while BuildQuery appends (PopUnsyncedQueries, frees).
+    StableSlots<QueryType> slot_queries;
     /// Free ids, oldest first, until BuildQuery takes them all: MSVC's deque of size_t allocated
     /// a block every two pushes, and a report per draw frees two queries.
     std::vector<size_t> old_queries;

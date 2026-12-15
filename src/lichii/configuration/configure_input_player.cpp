@@ -7,11 +7,17 @@
 #include <algorithm>
 #include <memory>
 #include <utility>
-#include <QInputDialog>
-#include <QMenu>
+#include <QDialogButtonBox>
+#include <QFontDatabase>
+#include <QGridLayout>
+#include <QLabel>
 #include <QMessageBox>
 #include <QMouseEvent>
+#include <QPainter>
+#include <QSpinBox>
+#include <QStandardItemModel>
 #include <QTimer>
+#include <QVBoxLayout>
 #include "common/assert.h"
 #include "common/param_package.h"
 #include "hid_core/frontend/emulated_controller.h"
@@ -20,14 +26,18 @@
 #include "input_common/drivers/keyboard.h"
 #include "input_common/drivers/mouse.h"
 #include "input_common/main.h"
-#include "qt_common/config/qt_config.h"
-#include "ui_configure_input_player.h"
 #include "lichii/bootmanager.h"
 #include "lichii/configuration/configure_input_player.h"
 #include "lichii/configuration/configure_input_player_widget.h"
 #include "lichii/configuration/configure_mouse_panning.h"
 #include "lichii/configuration/input_profiles.h"
+#include "lichii/spotlight/dialog.h"
+#include "lichii/spotlight/menu.h"
+#include "lichii/spotlight/theme.h"
+#include "lichii/spotlight/widgets.h"
 #include "lichii/util/limitable_input_dialog.h"
+#include "qt_common/config/qt_config.h"
+#include "ui_configure_input_player.h"
 
 const std::array<std::string, ConfigureInputPlayer::ANALOG_SUB_BUTTONS_NUM>
     ConfigureInputPlayer::analog_sub_buttons{{
@@ -160,6 +170,216 @@ QString GetDirectionName(const std::string& direction) {
     return QString::fromStdString(direction);
 }
 
+// Paper: controls-map-buttons. Cards, binding labels, combo boxes and pills of the Map buttons page.
+QString PlayerStyle() {
+    return Spotlight::ResolveStyleSheet(QStringLiteral(R"(
+QWidget[spotlightTransparent="true"],
+PlayerControlPreview {
+    background: transparent;
+}
+QGroupBox[card="true"] {
+    background-color: @fillFaint@;
+    border: 1px solid @strokeSubtle@;
+    border-radius: 18px;
+    margin: 0;
+    padding: 41px 14px 14px 14px;
+    font: 600 13px "Lexend";
+}
+QGroupBox[card="true"]::title {
+    subcontrol-origin: border;
+    subcontrol-position: top left;
+    left: 14px;
+    top: 14px;
+    padding: 0;
+    color: @text@;
+}
+QGroupBox[binding="true"],
+QGroupBox[bare="true"] {
+    background-color: transparent;
+    border: 0;
+    border-radius: 0;
+    margin: 0;
+    padding: 20px 0 0 0;
+    font: 600 11px "Lexend";
+}
+QGroupBox[bare="true"] {
+    padding: 0;
+}
+QGroupBox[binding="true"]::title {
+    subcontrol-origin: border;
+    subcontrol-position: top left;
+    left: 0;
+    top: 0;
+    padding: 0;
+    color: @textSecondary@;
+}
+QGroupBox[binding="true"]::title:disabled {
+    color: @textDisabled@;
+}
+QGroupBox[binding="true"] QPushButton {
+    background: transparent;
+    border: 0;
+    border-radius: 10px;
+    min-height: 32px;
+    max-height: 32px;
+    padding: 0;
+}
+QGroupBox[bare="true"]::indicator {
+    width: 0;
+    height: 0;
+    margin: 0;
+}
+QLabel[heading="true"] {
+    font: 600 13px "Lexend";
+    color: @textSecondary@;
+}
+QLabel[caption="true"] {
+    font: 500 12px "Lexend";
+    color: @textSecondary@;
+}
+QLabel[small="true"] {
+    font: 600 12px "Lexend";
+    color: @textSecondary@;
+}
+QLabel#labelZLThreshold,
+QLabel#labelZRThreshold {
+    font: 600 11px "Lexend";
+}
+QComboBox {
+    background-color: @fill@;
+    border: 1px solid transparent;
+    border-radius: 12px;
+    min-height: 32px;
+    max-height: 32px;
+    padding: 0 30px 0 13px;
+    font: 600 13px "Lexend";
+}
+QComboBox:hover,
+QComboBox:on {
+    background-color: @control@;
+}
+QComboBox:focus {
+    border-color: transparent;
+}
+QComboBox[keyboardFocus="true"] {
+    border-color: @text@;
+}
+QPushButton[pill="fill"],
+QPushButton[pill="ghost"] {
+    background-color: @fill@;
+    color: @text@;
+    border: 1px solid transparent;
+    border-radius: 17px;
+    min-height: 32px;
+    max-height: 32px;
+    padding: 0 17px;
+    font: 600 13px "Lexend";
+}
+QPushButton[pill="ghost"] {
+    background-color: transparent;
+}
+QPushButton[pill="fill"]:hover,
+QPushButton[pill="ghost"]:hover {
+    background-color: @ink36@;
+}
+QPushButton[pill="fill"]:disabled,
+QPushButton[pill="ghost"]:disabled {
+    color: @textDisabled@;
+}
+QPushButton#mousePanningButton,
+QPushButton#vibrationButton,
+QPushButton#motionButton {
+    min-height: 30px;
+    max-height: 30px;
+    border-radius: 16px;
+}
+QPushButton#vibrationButton,
+QPushButton#motionButton {
+    font: 600 12px "Lexend";
+}
+QPushButton[keyboardFocus="true"] {
+    border-color: @text@;
+}
+QSpinBox {
+    background-color: @field@;
+    border: 1px solid @menuStroke@;
+    border-radius: 12px;
+    min-height: 32px;
+    max-height: 32px;
+    padding: 0 6px;
+}
+QSlider {
+    min-height: 18px;
+    max-height: 18px;
+}
+QSlider::groove:horizontal {
+    height: 6px;
+    border-radius: 3px;
+    background-color: @controlHover@;
+}
+QSlider::sub-page:horizontal {
+    height: 6px;
+    border-radius: 3px;
+    background-color: @accent@;
+}
+QSlider::handle:horizontal {
+    width: 18px;
+    height: 18px;
+    margin: -6px 0;
+    border-radius: 9px;
+    background-color: @text@;
+}
+QFrame#mappingHint {
+    background-color: @ink10@;
+    border: 1px solid @strokeSubtle@;
+    border-radius: 14px;
+}
+QLabel#mappingHintText {
+    font: 400 13px "Lexend";
+    color: @textSoft@;
+}
+QFrame#deviceWarning {
+    background-color: @warning20@;
+    border: 1px solid @warning51@;
+    border-radius: 14px;
+}
+QLabel#labelDeviceWarning {
+    font: 400 13px "Lexend";
+    color: @warningText@;
+}
+)"));
+}
+
+/// Paper: the Set threshold card. Asks for a whole percentage; returns the old value on Cancel.
+int AskThreshold(QWidget* parent, int value) {
+    Spotlight::Dialog dialog(parent);
+    dialog.setWindowTitle(QObject::tr("Set threshold"));
+    dialog.SetIcon(QStringLiteral("sliders-horizontal"), Spotlight::Color::Accent());
+    dialog.SetSubtitle(QObject::tr("Choose a value between 0% and 100%"));
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(24);
+    layout->setSizeConstraint(QLayout::SetFixedSize);
+    auto* spin = new QSpinBox;
+    spin->setRange(0, 100);
+    spin->setValue(value);
+    spin->setSuffix(QStringLiteral(" %"));
+    spin->setFixedWidth(80);
+    layout->addWidget(spin, 0, Qt::AlignLeft);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    buttons->setMinimumWidth(296);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    spin->setFocus();
+    spin->selectAll();
+    return dialog.exec() == QDialog::Accepted ? spin->value() : value;
+}
+
+QIcon MenuIcon(const char* name) {
+    return Spotlight::Icon(QString::fromLatin1(name), Spotlight::Color::MenuInk(), 16);
+}
+
 void SetAnalogParam(const Common::ParamPackage& input_param, Common::ParamPackage& analog_param,
                     const std::string& button_name) {
     // The poller returned a complete axis, so set all the buttons
@@ -178,7 +398,112 @@ void SetAnalogParam(const Common::ParamPackage& input_param, Common::ParamPackag
 }
 } // namespace
 
+namespace {
+
+class BindingRow final : public QAbstractButton {
+public:
+    BindingRow(const QString& name, QPushButton* binding_) : binding{binding_} {
+        setText(name);
+        setFont(Spotlight::Font(15, 500));
+        setFocusPolicy(Qt::StrongFocus);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setFixedHeight(55);
+        setCursor(Qt::PointingHandCursor);
+        connect(this, &QAbstractButton::clicked, binding, &QPushButton::click);
+        connect(this, &QAbstractButton::clicked, this, [this] { update(); });
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        using namespace Spotlight;
+        QPainter painter(this);
+        painter.fillRect(rect(), underMouse() ? Color::RowHover() : Color::Fill());
+        painter.setPen(Color::Divider());
+        painter.drawLine(rect().bottomLeft(), rect().bottomRight());
+        if (HasKeyboardFocus(this)) {
+            painter.setPen(QPen(Color::Accent(), 2));
+            painter.drawRect(rect().adjusted(1, 1, -1, -1));
+        }
+        const QRect field = rect().adjusted(20, 0, -20, 0);
+        const int label =
+            std::min(field.width() * 2 / 3, fontMetrics().horizontalAdvance(text()) + 4);
+        painter.setPen(isEnabled() ? Color::Text() : Color::TextDisabled());
+        painter.drawText(field, Qt::AlignVCenter | Qt::AlignLeft,
+                         fontMetrics().elidedText(text(), Qt::ElideRight, label));
+        painter.setPen(isEnabled() ? Color::Accent() : Color::TextDisabled());
+        painter.drawText(
+            field, Qt::AlignVCenter | Qt::AlignRight,
+            fontMetrics().elidedText(binding->text(), Qt::ElideRight, field.width() - label - 12));
+    }
+
+private:
+    QPushButton* binding;
+};
+
+} // namespace
+
+InputBindingButton::InputBindingButton(QWidget* parent) : QPushButton(parent) {
+    setAttribute(Qt::WA_Hover);
+    setCursor(Qt::PointingHandCursor);
+    setFont(Spotlight::Font(12, 600));
+}
+
+void InputBindingButton::SetWaiting(bool waiting_) {
+    waiting = waiting_;
+    update();
+}
+
+QSize InputBindingButton::sizeHint() const {
+    return {88, 32};
+}
+
+QSize InputBindingButton::minimumSizeHint() const {
+    return {48, 32};
+}
+
+void InputBindingButton::paintEvent(QPaintEvent*) {
+    using namespace Spotlight;
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    const bool unset = text() == QObject::tr("[not set]");
+    QColor fill = Color::Field();
+    QColor stroke = Color::StrokeSubtle();
+    QColor ink = unset ? Color::TextMuted() : Color::Text();
+    qreal stroke_width = 1;
+    if (waiting) {
+        fill = Color::AccentSoft();
+        stroke = Color::Accent();
+        ink = Color::DestructiveText();
+        stroke_width = 1.5;
+    } else if (!isEnabled()) {
+        fill = Color::FillFaint();
+        ink = Color::TextDisabled();
+    } else if (isDown()) {
+        fill = Color::Control();
+    } else if (underMouse()) {
+        fill = Color::Fill();
+    }
+    if (HasKeyboardFocus(this)) {
+        stroke = Color::Text();
+    }
+    const qreal inset = stroke_width / 2;
+    p.setPen(QPen(stroke, stroke_width));
+    p.setBrush(fill);
+    p.drawRoundedRect(QRectF(rect()).adjusted(inset, inset, -inset, -inset), Radius::Small,
+                      Radius::Small);
+    p.setPen(ink);
+    const QRect text_rect = rect().adjusted(8, 0, -8, 0);
+    p.drawText(text_rect, Qt::AlignCenter,
+               fontMetrics().elidedText(text(), Qt::ElideRight, text_rect.width()));
+}
+
 QString ConfigureInputPlayer::ButtonToText(const Common::ParamPackage& param) {
+    if (param.Has("alt")) {
+        Common::ParamPackage first = param;
+        first.Erase("alt");
+        return QStringLiteral("%1 / %2").arg(
+            ButtonToText(first), ButtonToText(Common::ParamPackage{param.Get("alt", "")}));
+    }
     if (!param.Has("engine")) {
         return QObject::tr("[not set]");
     }
@@ -320,6 +645,37 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
         emulated_controller->EnableConfiguration();
     }
     ui->setupUi(this);
+    setStyleSheet(PlayerStyle());
+    for (auto* child : findChildren<QWidget*>()) {
+        if (child->metaObject() == &QWidget::staticMetaObject) {
+            child->setProperty("spotlightTransparent", true);
+        }
+    }
+    setProperty("spotlightTransparent", true);
+    ui->mappingHintIcon->setPixmap(Spotlight::IconPixmap(
+        QStringLiteral("info"), 16, Spotlight::Color::TextMuted(), devicePixelRatioF()));
+    ui->deviceWarningIcon->setPixmap(Spotlight::IconPixmap(
+        QStringLiteral("warning-circle"), 16, Spotlight::Color::Warning(), devicePixelRatioF()));
+    ui->comboDevices->setIconSize(QSize(15, 15));
+    QFont range_font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    range_font.setPixelSize(13);
+    range_font.setWeight(QFont::DemiBold);
+    ui->spinboxLStickRange->setFont(range_font);
+    ui->spinboxRStickRange->setFont(range_font);
+    for (auto* column : {ui->bottomLeft, ui->bottomRight}) {
+        column->setFixedWidth(218);
+    }
+    for (const auto& [slider, label] : {std::pair{ui->sliderZLThreshold, ui->labelZLThreshold},
+                                        std::pair{ui->sliderZRThreshold, ui->labelZRThreshold}}) {
+        connect(slider, &QSlider::valueChanged, label,
+                [label](int value) { label->setText(QStringLiteral("%1%").arg(value)); });
+    }
+    connect(ui->connectedToggle, &QAbstractButton::toggled, ui->groupConnectedController,
+            &QGroupBox::setChecked);
+    connect(ui->groupConnectedController, &QGroupBox::toggled, ui->connectedToggle,
+            &QAbstractButton::setChecked);
+    connect(ui->groupConnectedController, &QGroupBox::toggled, ui->comboControllerType,
+            &QWidget::setEnabled);
 
     setFocusPolicy(Qt::ClickFocus);
 
@@ -374,7 +730,13 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
             HandleClick(
                 button, button_id,
                 [=, this](const Common::ParamPackage& params) {
-                    emulated_controller->SetButtonParam(button_id, params);
+                    // Rebinding the button keeps its second binding.
+                    const auto old_param = emulated_controller->GetButtonParam(button_id);
+                    Common::ParamPackage new_param = params;
+                    if (old_param.Has("alt")) {
+                        new_param.Set("alt", old_param.Get("alt", ""));
+                    }
+                    emulated_controller->SetButtonParam(button_id, new_param);
                 },
                 InputCommon::Polling::InputType::Button);
         });
@@ -382,26 +744,45 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
         button->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(button, &QPushButton::customContextMenuRequested,
                 [=, this](const QPoint& menu_location) {
-                    QMenu context_menu;
+                    Spotlight::Menu context_menu;
                     Common::ParamPackage param = emulated_controller->GetButtonParam(button_id);
-                    context_menu.addAction(tr("Clear"), [&] {
+                    context_menu.addAction(MenuIcon("x"), tr("Clear"), [&] {
                         emulated_controller->SetButtonParam(button_id, {});
                         button_map[button_id]->setText(tr("[not set]"));
                     });
+                    if (param.Has("engine")) {
+                        context_menu.addAction(tr("Set second binding"), [&] {
+                            HandleClick(
+                                button_map[button_id], button_id,
+                                [=, this](const Common::ParamPackage& params) {
+                                    auto new_param = emulated_controller->GetButtonParam(button_id);
+                                    new_param.Set("alt", params.Serialize());
+                                    emulated_controller->SetButtonParam(button_id, new_param);
+                                },
+                                InputCommon::Polling::InputType::Button);
+                        });
+                    }
+                    if (param.Has("alt")) {
+                        context_menu.addAction(tr("Clear second binding"), [&] {
+                            param.Erase("alt");
+                            button_map[button_id]->setText(ButtonToText(param));
+                            emulated_controller->SetButtonParam(button_id, param);
+                        });
+                    }
                     if (param.Has("code") || param.Has("button") || param.Has("hat")) {
-                        context_menu.addAction(tr("Invert button"), [&] {
+                        context_menu.addAction(MenuIcon("arrows-down-up"), tr("Invert button"), [&] {
                             const bool invert_value = !param.Get("inverted", false);
                             param.Set("inverted", invert_value);
                             button_map[button_id]->setText(ButtonToText(param));
                             emulated_controller->SetButtonParam(button_id, param);
                         });
-                        context_menu.addAction(tr("Toggle button"), [&] {
+                        context_menu.addAction(MenuIcon("toggle-left"), tr("Toggle button"), [&] {
                             const bool toggle_value = !param.Get("toggle", false);
                             param.Set("toggle", toggle_value);
                             button_map[button_id]->setText(ButtonToText(param));
                             emulated_controller->SetButtonParam(button_id, param);
                         });
-                        context_menu.addAction(tr("Turbo button"), [&] {
+                        context_menu.addAction(MenuIcon("lightning"), tr("Turbo button"), [&] {
                             const bool turbo_value = !param.Get("turbo", false);
                             param.Set("turbo", turbo_value);
                             button_map[button_id]->setText(ButtonToText(param));
@@ -409,24 +790,22 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                         });
                     }
                     if (param.Has("axis")) {
-                        context_menu.addAction(tr("Invert axis"), [&] {
+                        context_menu.addAction(MenuIcon("arrows-left-right"), tr("Invert axis"), [&] {
                             const bool toggle_value = !(param.Get("invert", "+") == "-");
                             param.Set("invert", toggle_value ? "-" : "+");
                             button_map[button_id]->setText(ButtonToText(param));
                             emulated_controller->SetButtonParam(button_id, param);
                         });
-                        context_menu.addAction(tr("Invert button"), [&] {
+                        context_menu.addAction(MenuIcon("arrows-down-up"), tr("Invert button"), [&] {
                             const bool invert_value = !param.Get("inverted", false);
                             param.Set("inverted", invert_value);
                             button_map[button_id]->setText(ButtonToText(param));
                             emulated_controller->SetButtonParam(button_id, param);
                         });
-                        context_menu.addAction(tr("Set threshold"), [&] {
+                        context_menu.addAction(MenuIcon("sliders-horizontal"), tr("Set threshold"), [&] {
                             const int button_threshold =
                                 static_cast<int>(param.Get("threshold", 0.5f) * 100.0f);
-                            const int new_threshold = QInputDialog::getInt(
-                                this, tr("Set threshold"), tr("Choose a value between 0% and 100%"),
-                                button_threshold, 0, 100);
+                            const int new_threshold = AskThreshold(this, button_threshold);
                             param.Set("threshold", new_threshold / 100.0f);
 
                             if (button_id == Settings::NativeButton::ZL) {
@@ -437,7 +816,7 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                             }
                             emulated_controller->SetButtonParam(button_id, param);
                         });
-                        context_menu.addAction(tr("Toggle axis"), [&] {
+                        context_menu.addAction(MenuIcon("toggle-left"), tr("Toggle axis"), [&] {
                             const bool toggle_value = !param.Get("toggle", false);
                             param.Set("toggle", toggle_value);
                             button_map[button_id]->setText(ButtonToText(param));
@@ -467,23 +846,21 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
 
         connect(button, &QPushButton::customContextMenuRequested,
                 [=, this](const QPoint& menu_location) {
-                    QMenu context_menu;
+                    Spotlight::Menu context_menu;
                     Common::ParamPackage param = emulated_controller->GetMotionParam(motion_id);
-                    context_menu.addAction(tr("Clear"), [&] {
+                    context_menu.addAction(MenuIcon("x"), tr("Clear"), [&] {
                         emulated_controller->SetMotionParam(motion_id, {});
                         motion_map[motion_id]->setText(tr("[not set]"));
                     });
                     if (param.Has("motion")) {
-                        context_menu.addAction(tr("Set gyro threshold"), [&] {
+                        context_menu.addAction(MenuIcon("sliders-horizontal"), tr("Set gyro threshold"), [&] {
                             const int gyro_threshold =
                                 static_cast<int>(param.Get("threshold", 0.007f) * 1000.0f);
-                            const int new_threshold = QInputDialog::getInt(
-                                this, tr("Set threshold"), tr("Choose a value between 0% and 100%"),
-                                gyro_threshold, 0, 100);
+                            const int new_threshold = AskThreshold(this, gyro_threshold);
                             param.Set("threshold", new_threshold / 1000.0f);
                             emulated_controller->SetMotionParam(motion_id, param);
                         });
-                        context_menu.addAction(tr("Calibrate sensor"), [&] {
+                        context_menu.addAction(MenuIcon("target"), tr("Calibrate sensor"), [&] {
                             emulated_controller->StartMotionCalibration();
                         });
                     }
@@ -565,9 +942,9 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
 
             connect(analog_button, &QPushButton::customContextMenuRequested,
                     [=, this](const QPoint& menu_location) {
-                        QMenu context_menu;
+                        Spotlight::Menu context_menu;
                         Common::ParamPackage param = emulated_controller->GetStickParam(analog_id);
-                        context_menu.addAction(tr("Clear"), [&] {
+                        context_menu.addAction(MenuIcon("x"), tr("Clear"), [&] {
                             if (param.Get("engine", "") != "analog_from_button") {
                                 emulated_controller->SetStickParam(analog_id, {});
                                 for (auto button : analog_map_buttons[analog_id]) {
@@ -592,7 +969,7 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                             emulated_controller->SetStickParam(analog_id, param);
                             analog_map_buttons[analog_id][sub_button_id]->setText(tr("[not set]"));
                         });
-                        context_menu.addAction(tr("Center axis"), [&] {
+                        context_menu.addAction(MenuIcon("crosshair"), tr("Center axis"), [&] {
                             const auto stick_value =
                                 emulated_controller->GetSticksValues()[analog_id];
                             const float offset_x = stick_value.x.properties.offset;
@@ -618,7 +995,7 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                             param.Set("offset_y", -raw_value_y + offset_y);
                             emulated_controller->SetStickParam(analog_id, param);
                         });
-                        context_menu.addAction(tr("Invert axis"), [&] {
+                        context_menu.addAction(MenuIcon("arrows-left-right"), tr("Invert axis"), [&] {
                             if (sub_button_id == 2 || sub_button_id == 3) {
                                 const bool invert_value = param.Get("invert_x", "+") == "-";
                                 const std::string invert_str = invert_value ? "+" : "-";
@@ -660,14 +1037,14 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
         connect(
             analog_map_modifier_button[analog_id], &QPushButton::customContextMenuRequested,
             [=, this](const QPoint& menu_location) {
-                QMenu context_menu;
+                Spotlight::Menu context_menu;
                 Common::ParamPackage param = emulated_controller->GetStickParam(analog_id);
-                context_menu.addAction(tr("Clear"), [&] {
+                context_menu.addAction(MenuIcon("x"), tr("Clear"), [&] {
                     param.Set("modifier", "");
                     analog_map_modifier_button[analog_id]->setText(tr("[not set]"));
                     emulated_controller->SetStickParam(analog_id, param);
                 });
-                context_menu.addAction(tr("Toggle button"), [&] {
+                context_menu.addAction(MenuIcon("toggle-left"), tr("Toggle button"), [&] {
                     Common::ParamPackage modifier_param =
                         Common::ParamPackage{param.Get("modifier", "")};
                     const bool toggle_value = !modifier_param.Get("toggle", false);
@@ -676,7 +1053,7 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                     analog_map_modifier_button[analog_id]->setText(ButtonToText(modifier_param));
                     emulated_controller->SetStickParam(analog_id, param);
                 });
-                context_menu.addAction(tr("Invert button"), [&] {
+                context_menu.addAction(MenuIcon("arrows-down-up"), tr("Invert button"), [&] {
                     Common::ParamPackage modifier_param =
                         Common::ParamPackage{param.Get("modifier", "")};
                     const bool invert_value = !modifier_param.Get("inverted", false);
@@ -744,6 +1121,7 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
 
     if (debug || player_index == 9) {
         ui->groupConnectedController->setCheckable(false);
+        ui->connectedToggle->hide();
     }
 
     // The Debug Controller can only choose the Pro Controller.
@@ -825,6 +1203,7 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
             &ConfigureInputPlayer::SaveProfile);
 
     LoadConfiguration();
+    ui->connectedToggle->setChecked(ui->groupConnectedController->isChecked());
 }
 
 ConfigureInputPlayer::~ConfigureInputPlayer() {
@@ -868,12 +1247,112 @@ void ConfigureInputPlayer::RestoreConfiguration() {
     emulated_controller->RestoreConfig();
 }
 
+void ConfigureInputPlayer::SetBindingListVisible(bool visible) {
+    ui->header->setVisible(!visible);
+    ui->body->setVisible(!visible);
+    if (!binding_list && visible) {
+        binding_list = new QWidget;
+        binding_list->setProperty("spotlightTransparent", true);
+        auto* grid = new QGridLayout(binding_list);
+        grid->setContentsMargins(0, 0, 0, 0);
+        grid->setSpacing(0);
+        grid->setColumnStretch(0, 1);
+        grid->setColumnStretch(1, 1);
+        int index = 0;
+        const auto add = [&](const QString& name, QPushButton* source) {
+            if (!source->isVisibleTo(ui->body)) {
+                return;
+            }
+            auto* row = new BindingRow(name, source);
+            grid->addWidget(row, index / 2, index % 2);
+            ++index;
+            row->setContextMenuPolicy(Qt::CustomContextMenu);
+            connect(row, &QWidget::customContextMenuRequested, this,
+                    [this, row, source](const QPoint& pos) {
+                        emit source->customContextMenuRequested(
+                            source->mapFromGlobal(row->mapToGlobal(pos)));
+                        emit BindingsChanged();
+                    });
+            const auto refresh = [row, source] {
+                row->setEnabled(source->isEnabled());
+                row->setAccessibleDescription(source->text());
+                row->update();
+            };
+            connect(this, &ConfigureInputPlayer::BindingsChanged, row, refresh);
+            refresh();
+        };
+        add(tr("A"), ui->buttonA);
+        add(tr("B"), ui->buttonB);
+        add(tr("X"), ui->buttonX);
+        add(tr("Y"), ui->buttonY);
+        add(ui->buttonMiscButtonsPlusGroup->title(), ui->buttonPlus);
+        add(tr("Minus"), ui->buttonMinus);
+        add(tr("L"), ui->buttonL);
+        add(ui->buttonShoulderButtonsRGroup->title(), ui->buttonR);
+        add(ui->buttonShoulderButtonsButtonZLGroup->title(), ui->buttonZL);
+        add(ui->buttonShoulderButtonsZRGroup->title(), ui->buttonZR);
+        add(tr("Left SL"), ui->buttonSLLeft);
+        add(tr("Left SR"), ui->buttonSRLeft);
+        add(tr("Right SL"), ui->buttonSLRight);
+        add(tr("Right SR"), ui->buttonSRRight);
+        add(tr("D-pad up"), ui->buttonDpadUp);
+        add(tr("D-pad down"), ui->buttonDpadDown);
+        add(tr("D-pad left"), ui->buttonDpadLeft);
+        add(tr("D-pad right"), ui->buttonDpadRight);
+        for (std::size_t stick = 0; stick < analog_map_buttons.size(); ++stick) {
+            const auto name = stick == 0 ? ui->LStick->title() : ui->RStick->title();
+            const auto& directions = analog_map_buttons[stick];
+            add(tr("%1 up").arg(name), directions[0]);
+            add(tr("%1 down").arg(name), directions[1]);
+            add(tr("%1 left").arg(name), directions[2]);
+            add(tr("%1 right").arg(name), directions[3]);
+        }
+        add(tr("Press left stick"), ui->buttonLStick);
+        add(tr("Press right stick"), ui->buttonRStick);
+        add(tr("Home"), ui->buttonHome);
+        add(tr("Capture"), ui->buttonScreenshot);
+        ui->main->addWidget(binding_list);
+        connect(ui->comboControllerType, &QComboBox::currentIndexChanged, binding_list, [this] {
+            const bool shown = !binding_list->isHidden();
+            delete binding_list;
+            binding_list = nullptr;
+            SetBindingListVisible(shown);
+        });
+    }
+    if (binding_list) {
+        binding_list->setVisible(visible);
+        emit BindingsChanged();
+    }
+}
+
 void ConfigureInputPlayer::showEvent(QShowEvent* event) {
     if (bottom_row == nullptr) {
         return;
     }
     QWidget::showEvent(event);
     ui->main->addWidget(bottom_row);
+}
+
+void ConfigureInputPlayer::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    ArrangeColumns();
+}
+
+void ConfigureInputPlayer::ArrangeColumns() {
+    const bool narrow = width() < 900;
+    if (narrow_columns == narrow) {
+        return;
+    }
+    narrow_columns = narrow;
+    ui->bodyLayout->removeWidget(ui->bottomMiddle);
+    ui->bodyLayout->removeWidget(ui->bottomRight);
+    if (narrow) {
+        ui->bodyLayout->addWidget(ui->bottomMiddle, 0, 1, 2, 1, Qt::AlignTop);
+        ui->bodyLayout->addWidget(ui->bottomRight, 1, 0, Qt::AlignTop);
+    } else {
+        ui->bodyLayout->addWidget(ui->bottomMiddle, 0, 1, Qt::AlignTop);
+        ui->bodyLayout->addWidget(ui->bottomRight, 0, 2, Qt::AlignTop);
+    }
 }
 
 void ConfigureInputPlayer::changeEvent(QEvent* event) {
@@ -994,6 +1473,14 @@ void ConfigureInputPlayer::RestoreDefaults() {
     UpdateMappingWithDefaults();
 }
 
+QString ConfigureInputPlayer::ControllerName() const {
+    return ui->comboControllerType->currentText();
+}
+
+QString ConfigureInputPlayer::DeviceName() const {
+    return ui->comboDevices->currentText();
+}
+
 void ConfigureInputPlayer::ClearAll() {
     for (int button_id = 0; button_id < Settings::NativeButton::NumButtons; ++button_id) {
         const auto* const button = button_map[button_id];
@@ -1094,6 +1581,7 @@ void ConfigureInputPlayer::UpdateUI() {
         modifier_slider->setVisible(!is_controller);
         range_groupbox->setVisible(is_controller);
     }
+    emit BindingsChanged();
 }
 
 void ConfigureInputPlayer::SetConnectableControllers() {
@@ -1134,6 +1622,19 @@ void ConfigureInputPlayer::SetConnectableControllers() {
     // Disable all unsupported controllers
     if (!Settings::values.enable_all_controllers) {
         return;
+    }
+
+    if (npad_style_set.palma == 1 || npad_style_set.lark == 1 || npad_style_set.lucia == 1 ||
+        npad_style_set.lagoon == 1 || npad_style_set.lager == 1) {
+        auto* combo = ui->comboControllerType;
+        combo->insertSeparator(combo->count());
+        combo->addItem(tr("ONLY WHEN THE GAME SUPPORTS THEM"));
+        const int header = combo->count() - 1;
+        combo->setItemData(header, Spotlight::Font(10, 600), Qt::FontRole);
+        combo->setItemData(header, Spotlight::Color::TextMuted(), Qt::ForegroundRole);
+        if (auto* model = qobject_cast<QStandardItemModel*>(combo->model())) {
+            model->item(header)->setEnabled(false);
+        }
     }
 
     if (npad_style_set.palma == 1) {
@@ -1185,7 +1686,12 @@ void ConfigureInputPlayer::UpdateInputDevices() {
     input_devices = input_subsystem->GetInputDevices();
     ui->comboDevices->clear();
     for (const auto& device : input_devices) {
-        ui->comboDevices->addItem(QString::fromStdString(device.Get("display", "Unknown")), {});
+        const auto engine = device.Get("engine", "");
+        const bool keyboard = engine == "keyboard" || engine == "mouse";
+        ui->comboDevices->addItem(
+            Spotlight::Icon(keyboard ? QStringLiteral("keyboard") : QStringLiteral("game-controller"),
+                            Spotlight::Color::TextSecondary(), 15),
+            QString::fromStdString(device.Get("display", "Unknown")));
     }
 }
 
@@ -1207,7 +1713,7 @@ void ConfigureInputPlayer::UpdateDeviceWarning() {
         }
     }
     ui->labelDeviceWarning->setText(QString::fromStdString(warning));
-    ui->labelDeviceWarning->setVisible(!warning.empty());
+    ui->deviceWarning->setVisible(!warning.empty());
 }
 
 void ConfigureInputPlayer::UpdateControllerAvailableButtons() {
@@ -1514,6 +2020,8 @@ void ConfigureInputPlayer::HandleClick(
     } else {
         button->setText(tr("[waiting]"));
     }
+    waiting_button = static_cast<InputBindingButton*>(button);
+    waiting_button->SetWaiting(true);
     button->setFocus();
 
     input_setter = std::move(new_input_setter);
@@ -1544,6 +2052,10 @@ void ConfigureInputPlayer::SetPollingResult(const Common::ParamPackage& params, 
     if (!abort) {
         (*input_setter)(params);
     }
+    if (waiting_button != nullptr) {
+        waiting_button->SetWaiting(false);
+        waiting_button = nullptr;
+    }
 
     UpdateUI();
     UpdateInputDeviceCombobox();
@@ -1558,6 +2070,14 @@ bool ConfigureInputPlayer::IsInputAcceptable(const Common::ParamPackage& params)
     }
 
     if (params.Has("motion")) {
+        return true;
+    }
+
+    // Joy-Con pairs take mouse buttons alongside a controller, so a Joy-Con 2 mouse can brake with
+    // ZL/ZR while the controller handles the rest.
+    if (params.Get("engine", "") == "mouse" && params.Has("button") &&
+        GetControllerTypeFromIndex(ui->comboControllerType->currentIndex()) ==
+            Core::HID::NpadStyleIndex::JoyconDual) {
         return true;
     }
 
@@ -1584,6 +2104,10 @@ void ConfigureInputPlayer::mousePressEvent(QMouseEvent* event) {
 }
 
 void ConfigureInputPlayer::wheelEvent(QWheelEvent* event) {
+    if (!input_setter) {
+        event->ignore();
+        return;
+    }
     const int x = event->angleDelta().x();
     const int y = event->angleDelta().y();
     input_subsystem->GetMouse()->MouseWheelChange(x, y);

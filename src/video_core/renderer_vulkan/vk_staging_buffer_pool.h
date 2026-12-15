@@ -6,11 +6,11 @@
 #pragma once
 
 #include <climits>
-#include <unordered_map>
-#include <vector>
+#include <mutex>
 
 #include "common/common_types.h"
 #include "video_core/buffer_cache/command_arena.h"
+#include "video_core/renderer_vulkan/vk_staging_buffer_entries.h"
 #include "video_core/renderer_vulkan/vk_stream_ring.h"
 
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
@@ -29,6 +29,8 @@ struct StagingBufferRef {
     MemoryUsage usage;
     u32 log2_level;
     u64 index;
+    u64 stream_epoch0{};
+    u64 stream_epoch1{};
 };
 
 class StagingBufferPool {
@@ -37,18 +39,32 @@ public:
 
     /// clock: the buffer side's pool (EDEN_NX2_BUFFER_ARENA) tags its memory with the arena's
     /// stamps instead of scheduler ticks. Two pools share one stream buffer's size (divisor 2).
+    /// unshared: true for a pool owned exclusively by one thread (e.g. GPURender uniform stream).
     explicit StagingBufferPool(const Device& device, MemoryAllocator& memory_allocator,
                                Scheduler& scheduler,
                                const VideoCommon::ArenaClock* clock = nullptr,
-                               u32 stream_divisor = 1);
+                               u32 stream_divisor = 1, bool unshared = false);
     ~StagingBufferPool();
 
     StagingBufferRef Request(size_t size, MemoryUsage usage, bool deferred = false);
-    void FreeDeferred(StagingBufferRef& ref);
+    void FreeDeferred(StagingBufferRef& ref) noexcept;
 
     [[nodiscard]] VkBuffer StreamBuf() const noexcept {
         return *stream_buffer;
     }
+
+    [[nodiscard]] bool IsStreamRangeReusable(VkDeviceSize offset, size_t size, u64 epoch0,
+                                             u64 epoch1) const noexcept {
+        const auto lock = LockSharedPool();
+        return stream_ring.IsRangeReusable(static_cast<size_t>(offset), size, epoch0, epoch1);
+    }
+
+    void TouchStreamRange(VkDeviceSize offset, size_t size) noexcept {
+        const auto lock = LockSharedPool();
+        stream_ring.TouchRange(static_cast<size_t>(offset), size, Now());
+    }
+
+    void ExtendTick(u64 from_tick) noexcept;
 
     void TickFrame();
 
@@ -73,6 +89,7 @@ private:
         u32 log2_level;
         u64 index;
         u64 tick = 0;
+        bool retired{};
 
         StagingBufferRef Ref() const noexcept {
             return {
@@ -87,17 +104,8 @@ private:
         }
     };
 
-    struct StagingBuffers {
-        std::vector<StagingBuffer> entries;
-        /// Handed out deferred, by index, until FreeDeferred: lookups don't scan them. Tens of
-        /// thousands of copies of GPU-written command list pages stay held in Hyrule Warriors:
-        /// Age of Imprisonment fights, which made each dispatch's copies scan them all.
-        std::unordered_map<u64, StagingBuffer> deferred;
-        size_t delete_index = 0;
-        size_t iterate_index = 0;
-    };
-
     static constexpr size_t NUM_LEVELS = sizeof(size_t) * CHAR_BIT;
+    using StagingBuffers = StagingBufferEntries<StagingBuffer>;
     using StagingBuffersCache = std::array<StagingBuffers, NUM_LEVELS>;
 
     StagingBufferRef GetStreamBuffer(size_t size);
@@ -119,6 +127,9 @@ private:
 
     void ReleaseCache(MemoryUsage usage);
 
+    [[nodiscard]] std::unique_lock<std::mutex> LockSharedPool() const;
+    void ReleaseMemoryLocked();
+
     /// Frees every staging buffer the GPU is done with, of every kind (out of memory).
     void ReleaseIdleBuffers();
 
@@ -130,6 +141,8 @@ private:
     MemoryAllocator& memory_allocator;
     Scheduler& scheduler;
     const VideoCommon::ArenaClock* clock;
+    const bool shared_pool;
+    mutable std::mutex pool_mutex;
 
     vk::Buffer stream_buffer;
     VkDeviceAddress stream_buffer_address{};

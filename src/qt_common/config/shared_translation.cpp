@@ -105,6 +105,10 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, cpu_ticks, tr("Custom CPU Ticks"),
            tr("Set a custom value of CPU ticks. Higher values can increase performance, but may "
               "cause deadlocks. A range of 77-21000 is recommended."));
+    INSERT(Settings, yield_backoff, tr("Back off spinning threads"),
+           tr("When a game thread keeps yielding with nothing else to run, briefly gives its "
+              "host CPU core away instead of spinning.\nSaves CPU time and power, but on hosts "
+              "that lower their clocks with the load it can cost some frame pacing."));
     INSERT(Settings, cpu_backend, tr("Backend:"), QString());
 
     // Cpu Debug
@@ -188,8 +192,8 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, frame_rate_limit, tr("Frame rate limit (Switch 2):"),
            tr("Rate of the Switch 2 VSync event that games start their frames on (default 60 Hz)."
               "\nAbove 60 Hz most games run too fast; use it with a game patch that follows real "
-              "time, such as \"FPS Unlock (built-in)\" for Ocarina of Time.\nTakes effect when a "
-              "game starts."));
+              "time, such as \"FPS Unlock (built-in)\" for Ocarina of Time or Tears of the "
+              "Kingdom.\nTakes effect when a game starts."));
     INSERT(Settings, fsr_sharpening_slider, tr("RCAS Sharpness:"),
            tr("Strength of RCAS (AMD's contrast-adaptive sharpening) on the upscaler used in place "
               "of a game's DLSS (AMD FSR 3.1); 0% turns it off.\nAlso sets the sharpening "
@@ -337,6 +341,12 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, frame_gen_flyhigh_protect_hud, tr("Keep HUD Still (FlyHigh)"),
            tr("Pixels that have not changed for several frames, such as a HUD, are shown as they "
               "are instead of being interpolated."));
+    INSERT(Settings, frame_gen_flyhigh_precise_motion, tr("Precise Motion (FlyHigh)"),
+           tr("Refines fast motion above 1280 px wide on 800 lines instead of 400. Costs more GPU "
+              "time per pair."));
+    INSERT(Settings, frame_gen_flyhigh_gpu_priority, tr("GPU Priority (FlyHigh)"),
+           tr("Windows only: Lichii's GPU work goes ahead of other programs', so the generated "
+              "frames reach the screen in time. Needs no administrator rights."));
     INSERT(Settings, frame_gen_dump_flow, tr("Dump Optical Flow"), QString());
 
     // Renderer (Advanced Graphics)
@@ -396,8 +406,12 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, pin_gpu_threads, tr("Pin GPU threads to their own cores"),
            tr("Pins the emulator's GPU threads to dedicated physical CPU cores and keeps the "
               "emulated CPU cores off them.\n"
-              "Can hurt performance on CPUs with few cores. Skipped on CPUs with fewer than 6 "
-              "physical performance cores.\n"
+              "Can hurt performance on CPUs with few cores. On Linux, a CPU of 4 cores with "
+              "8 threads, such as the Steam Deck's, gives only the back GPU thread a core of its "
+              "own. Skipped on other CPUs with fewer than 6 physical performance cores.\n"
+              "On Linux, when GameMode 1.8 or later is in use it undoes this within seconds: "
+              "turn off GameMode in the emulator's settings, or set both pin_cores=no and "
+              "park_cores=no under [cpu] in gamemode.ini.\n"
               "Windows and Linux only. Takes effect when a game starts."));
 
     INSERT(Settings, use_vulkan_driver_pipeline_cache, tr("Use Vulkan pipeline cache"),
@@ -477,10 +491,9 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, enable_buffer_history, tr("Enable buffer history"),
            tr("Enables access to previous buffer states.\nThis option may improve rendering "
               "quality and performance consistency in some games."));
-    INSERT(Settings, render_thread, tr("Render thread (experimental)"),
+    INSERT(Settings, render_thread, tr("Render thread"),
            tr("The GPU render thread records Vulkan commands off the GPU back thread, so the two "
-              "run side by side on Switch 2 games. Experimental and off by default.\nTakes effect "
-              "after restarting the game."));
+              "run side by side on Switch 2 games.\nTakes effect after restarting the game."));
     INSERT(Settings, fix_bloom_effects, tr("Fix bloom effects"), tr("Removes bloom in Burnout."));
 
     // Renderer (Extensions)
@@ -541,6 +554,7 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     // Debugging Graphics
 
     // Network
+    INSERT(Settings, airplane_mode, tr("Airplane mode"), tr("Games see no network at all"));
 
     // Web Service
 
@@ -549,6 +563,8 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     // Ui General
     INSERT(UISettings, select_user_on_boot, tr("Prompt for user profile on boot"),
            tr("Useful if multiple people use the same PC."));
+    INSERT(UISettings, show_fullscreen_hint, tr("Show fullscreen controls hint"),
+           tr("Shows the controls hint when entering fullscreen."));
     INSERT(UISettings, pause_when_in_background, tr("Pause when not in focus"),
            tr("Pauses emulation when focusing on other windows."));
     INSERT(UISettings, confirm_before_stopping, tr("Confirm before stopping emulation"),
@@ -556,8 +572,18 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "it bypasses such prompts and directly exits the emulation."));
     INSERT(UISettings, hide_mouse, tr("Hide mouse on inactivity"),
            tr("Hides the mouse after 2.5s of inactivity."));
+    INSERT(UISettings, show_shader_toast, tr("Show shader compilation toast"),
+           tr("Shows a corner popup in fullscreen while shaders are building. "
+              "When turned off, exit fullscreen and expand the in-game bar if collapsed to view "
+              "shader progress."));
     INSERT(UISettings, check_for_updates, tr("Check for updates"),
            tr("Whether or not to check for updates upon startup."));
+    INSERT(UISettings, update_channel, tr("Update channel"),
+           tr("Stable offers the numbered releases. Nightly offers the newest untested build of "
+              "nx2, rebuilt when it changes, checked every 4 hours."));
+    INSERT(UISettings, system_title_bar, tr("Use system title bar"),
+           tr("Lets the window manager draw the title bar and window controls. Applies after a "
+              "restart."));
 
     // Linux
     INSERT(UISettings, enable_gamemode, tr("Enable Gamemode"), QString());
@@ -645,11 +671,13 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
         {Settings::EnumMetadata<Settings::RendererBackend>::Index(),
          {PAIR(RendererBackend, Vulkan, tr("Vulkan")),
 #ifdef HAS_OPENGL
-          PAIR(RendererBackend, OpenGL_GLSL, tr("OpenGL GLSL")),
-          PAIR(RendererBackend, OpenGL_GLASM, tr("OpenGL GLASM (Assembly Shaders, NVIDIA Only)")),
-          PAIR(RendererBackend, OpenGL_SPIRV, tr("OpenGL SPIR-V (Experimental, AMD/Mesa Only)")),
+          PAIR(RendererBackend, OpenGL_GLSL, tr("OpenGL GLSL (Switch 1 only)")),
+          PAIR(RendererBackend, OpenGL_GLASM,
+               tr("OpenGL GLASM (Switch 1 only, assembly shaders, NVIDIA only)")),
+          PAIR(RendererBackend, OpenGL_SPIRV,
+               tr("OpenGL SPIR-V (Switch 1 only, experimental, AMD/Mesa only)")),
 #endif
-          PAIR(RendererBackend, Null, tr("Null"))}});
+         }});
     translations->insert({Settings::EnumMetadata<Settings::GpuAccuracy>::Index(),
                           {
                               PAIR(GpuAccuracy, Low, tr("Fast")),
@@ -680,7 +708,6 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
              PAIR(CpuAccuracy, Accurate, tr("Accurate")),
              PAIR(CpuAccuracy, Unsafe, tr("Unsafe")),
              PAIR(CpuAccuracy, Paranoid, tr("Paranoid (disables most optimizations)")),
-             PAIR(CpuAccuracy, Debugging, tr("Debugging")),
          }});
     translations->insert({Settings::EnumMetadata<Settings::CpuBackend>::Index(),
                           {
@@ -775,6 +802,7 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
                               PAIR(AspectRatio, R4_3, tr("Force 4:3")),
                               PAIR(AspectRatio, R21_9, tr("Force 21:9")),
                               PAIR(AspectRatio, R16_10, tr("Force 16:10")),
+                              PAIR(AspectRatio, R32_9, tr("Force 32:9")),
                               PAIR(AspectRatio, Stretch, tr("Stretch to Window")),
                           }});
     translations->insert({Settings::EnumMetadata<Settings::AnisotropyMode>::Index(),
@@ -919,6 +947,11 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
              PAIR(ConfirmStop, Ask_Based_On_Game, tr("Only if game specifies not to stop")),
              PAIR(ConfirmStop, Ask_Never, tr("Never ask")),
          }});
+    translations->insert({Settings::EnumMetadata<Settings::UpdateChannel>::Index(),
+                          {
+                              PAIR(UpdateChannel, Stable, tr("Stable")),
+                              PAIR(UpdateChannel, Nightly, tr("Nightly")),
+                          }});
     translations->insert({Settings::EnumMetadata<Settings::GpuClock>::Index(),
                           {
                               PAIR(GpuClock, Normal, tr("Normal")),

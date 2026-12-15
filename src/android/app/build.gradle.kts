@@ -280,6 +280,47 @@ android {
     }
 }
 
+// SDL's Java sources, a source directory of the main source set (externals/generated/sdl/java),
+// are copied there by the CMake configure step, so on a fresh tree a variant's Kotlin compile
+// has to wait for it. Each compile waits only for the configure tasks of its own variant: those
+// its merge<Variant>NativeLibs task depends on through the native build.
+fun cmakeConfigureTasks(root: Task): Set<Task> {
+    val found = mutableSetOf<Task>()
+    val seen = mutableSetOf<Task>()
+    val queue = ArrayDeque(listOf(root))
+    while (queue.isNotEmpty()) {
+        val task = queue.removeFirst()
+        for (dependency in task.taskDependencies.getDependencies(task)) {
+            if (!seen.add(dependency)) {
+                continue
+            }
+            when {
+                dependency.name.startsWith("configureCMake") -> found += dependency
+                dependency.name.startsWith("buildCMake") -> queue += dependency
+            }
+        }
+    }
+    // Found nothing: the plugin's native tasks are named differently, and the order this sets
+    // would be lost without a sign.
+    check(found.isNotEmpty()) { "no configureCMake task found for ${root.name}" }
+    return found
+}
+
+tasks.configureEach {
+    val variant = Regex("^compile(\\w+)Kotlin$").find(name)?.groupValues?.get(1)
+        ?: return@configureEach
+    if (variant.endsWith("UnitTest") || variant.endsWith("AndroidTest")) {
+        return@configureEach
+    }
+    // A compile task of something other than an app variant has no native libraries to wait for.
+    dependsOn(
+        Callable {
+            tasks.findByName("merge${variant}NativeLibs")?.let { cmakeConfigureTasks(it) }
+                ?: emptySet()
+        }
+    )
+}
+
 idea {
     module {
         // Inclusion to exclude build/ dir from non-Android
@@ -330,6 +371,7 @@ play {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.recyclerview:recyclerview:1.4.0")

@@ -8,7 +8,6 @@
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/nca_metadata.h"
 #include "core/file_sys/patch_manager.h"
-#include "core/file_sys/program_metadata.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/romfs_factory.h"
 #include "core/hle/service/am/process_creation.h"
@@ -95,39 +94,34 @@ std::unique_ptr<Process> CreateApplicationProcess(std::vector<u8>& out_control, 
             std::fill(out_control.begin(), out_control.end(), (u8) 0);
         }
 
-        auto& storage = system.GetContentProviderUnion();
-        Service::Glue::ApplicationLaunchProperty launch{};
-        launch.title_id = process->GetProgramId();
-
-        FileSys::PatchManager pm{launch.title_id, system.GetFileSystemController(), storage};
-        launch.version = pm.GetGameVersion().value_or(0);
-
-        // TODO(DarkLordZach): When FSController/Game Card Support is added, if
-        // current_process_game_card use correct StorageId
-        launch.base_game_storage_id = GetStorageIdForFrontendSlot(storage.GetSlotForEntry(launch.title_id, FileSys::ContentRecordType::Program));
-        launch.update_storage_id = GetStorageIdForFrontendSlot(storage.GetSlotForEntry(FileSys::GetUpdateTitleID(launch.title_id), FileSys::ContentRecordType::Program));
-
+        const auto launch = BuildApplicationLaunchProperty(system, process->GetProgramId());
         system.GetARPManager().Register(launch.title_id, launch, out_control);
         return process;
     }
     return nullptr;
 }
 
+Glue::ApplicationLaunchProperty BuildApplicationLaunchProperty(Core::System& system, u64 program_id) {
+    auto& storage = system.GetContentProviderUnion();
+    const auto base_slot = storage.GetSlotForEntry(program_id, FileSys::ContentRecordType::Program);
+    const auto update_slot = storage.GetSlotForEntry(FileSys::GetUpdateTitleID(program_id),
+                                                     FileSys::ContentRecordType::Program);
+    const FileSys::PatchManager pm{program_id, system.GetFileSystemController(), storage};
+    return {
+        .title_id = program_id,
+        .version = pm.GetGameVersion().value_or(0),
+        .base_game_storage_id = GetStorageIdForFrontendSlot(base_slot),
+        .update_storage_id = GetStorageIdForFrontendSlot(update_slot),
+    };
+}
+
 bool IsSwitch2Application(Core::System& system, u64 program_id) {
     auto& storage = system.GetContentProviderUnion();
-    // An installed update is opened without its base: only its RomFS needs one, not its ExeFS.
-    if (const auto update_raw = storage.GetEntryRaw(FileSys::GetUpdateTitleID(program_id),
-                                                    FileSys::ContentRecordType::Program)) {
-        const FileSys::NCA update{update_raw, nullptr, true};
-        const auto exefs =
-            update.GetStatus() == Loader::ResultStatus::Success ? update.GetExeFS() : nullptr;
-        if (const auto npdm = exefs != nullptr ? exefs->GetFile("main.npdm") : nullptr) {
-            FileSys::ProgramMetadata metadata;
-            return metadata.Load(npdm) == Loader::ResultStatus::Success && metadata.IsSwitch2();
-        }
-    }
     const auto nca_raw = storage.GetEntryRaw(program_id, FileSys::ContentRecordType::Program);
-    return nca_raw != nullptr && Core::FindSwitch2Program(nca_raw, program_id, 0).has_value();
+    const auto base =
+        nca_raw != nullptr ? Core::FindSwitch2Program(nca_raw, program_id, 0) : std::nullopt;
+    const FileSys::PatchManager patch{program_id, system.GetFileSystemController(), storage};
+    return patch.GetSwitch2ProgramId(base).has_value();
 }
 
 bool ReinitializeProcess(Core::System& system, Process& process, u64 program_id) {

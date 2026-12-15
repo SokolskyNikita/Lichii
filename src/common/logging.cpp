@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: 2014 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <new>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -89,11 +90,16 @@ const char* GetLevelName(Level log_level) {
 // Some IDEs prefer <file>:<line> instead, so let's just do that :)
 std::string FormatLogMessage(const Entry& entry) noexcept {
     if (!entry.filename) return "";
-    auto const time_seconds = uint32_t(entry.timestamp.count() / 1000000);
-    auto const time_fractional = uint32_t(entry.timestamp.count() % 1000000);
-    auto const class_name = GetLogClassName(entry.log_class);
-    auto const level_name = GetLevelName(entry.log_level);
-    return fmt::format("[{:4d}.{:06d}] {} <{}> {}:{}:{}: {}\n", time_seconds, time_fractional, class_name, level_name, entry.filename, entry.line_num, entry.function, entry.message);
+    try {
+        auto const time_seconds = uint32_t(entry.timestamp.count() / 1000000);
+        auto const time_fractional = uint32_t(entry.timestamp.count() % 1000000);
+        auto const class_name = GetLogClassName(entry.log_class);
+        auto const level_name = GetLevelName(entry.log_level);
+        return fmt::format("[{:4d}.{:06d}] {} <{}> {}:{}:{}: {}\n", time_seconds, time_fractional, class_name, level_name, entry.filename, entry.line_num, entry.function, entry.message);
+    } catch (const std::bad_alloc&) {
+        // This function is noexcept; an allocation failure must not end the emulator.
+        return {};
+    }
 }
 
 template <typename It>
@@ -351,7 +357,11 @@ struct FileBackend final : public Backend {
                 boost::replace_all(message, username, "user");
         }
 #endif
-        bytes_written += file->WriteSpan(std::span<const char>{message.begin(), message.end()});
+        // Every thread that logs writes here, with no lock (the file's own writes are locked).
+        const std::size_t line_bytes =
+            file->WriteSpan(std::span<const char>{message.begin(), message.end()});
+        const std::size_t written =
+            bytes_written.fetch_add(line_bytes, std::memory_order_relaxed) + line_bytes;
 
         // Option to log each line rather than 4k buffers
         if (Settings::values.log_flush_line.GetValue())
@@ -360,7 +370,7 @@ struct FileBackend final : public Backend {
         using namespace Common::Literals;
         // Prevent logs from exceeding a set maximum size in the event that log entries are spammed.
         const auto write_limit = Settings::values.extended_logging.GetValue() ? 1_GiB : 100_MiB;
-        const bool write_limit_exceeded = bytes_written > write_limit;
+        const bool write_limit_exceeded = written > write_limit;
         if (entry.log_level >= Level::Error || write_limit_exceeded) {
             // Stop writing after the write limit is exceeded.
             // Don't close the file so we can print a stacktrace if necessary
@@ -389,8 +399,8 @@ private:
     std::optional<FS::FileLock> lock;
 #endif
     std::optional<FS::IOFile> file;
-    std::size_t bytes_written = 0;
-    bool enabled = true;
+    std::atomic<std::size_t> bytes_written = 0;
+    std::atomic_bool enabled = true;
 };
 #endif
 /// @brief Backend that keeps the last lines in memory, off unless the debug server turns it on
@@ -401,7 +411,11 @@ struct RingBackend final : public Backend {
         }
         try {
             std::string text = FormatLogMessage(entry);
-            if (!text.empty() && text.back() == '\n') {
+            // Formatting can return an empty string on OOM. Preserve buffered diagnostics.
+            if (text.empty()) {
+                return;
+            }
+            if (text.back() == '\n') {
                 text.pop_back();
             }
             std::scoped_lock lock{mutex};

@@ -5,21 +5,23 @@
 
 #include <string_view>
 #include <QDate>
-#include <QDialog>
 #include <QList>
+
+#include "lichii/spotlight/dialog.h"
 
 class QLabel;
 class QScrollArea;
 class QToolButton;
 class QVBoxLayout;
 
-class WhatsNewDialog final : public QDialog {
+class WhatsNewDialog final : public Spotlight::Dialog {
     Q_OBJECT
 
 public:
     enum class StartupAction { None, Remember, Show };
 
-    explicit WhatsNewDialog(quint32 build, QDate build_date, bool include_pending, QWidget* parent);
+    explicit WhatsNewDialog(quint32 build, QDate build_date, bool include_pending, QWidget* parent,
+                            QString build_label = {});
 
     [[nodiscard]] static quint32 ParseBuildTag(std::string_view tag);
     [[nodiscard]] static StartupAction OnStartup(quint32 build, quint32 last_seen, bool first_start,
@@ -44,10 +46,12 @@ private:
     void ShowRelease(qsizetype index);
 
     const QList<Release> releases;
+    const QString current_label;
     qsizetype current_index{};
     QLabel* metadata{};
     QLabel* summary{};
     QScrollArea* scroll{};
+    QWidget* highlight_card{};
     QVBoxLayout* highlights{};
     QToolButton* previous{};
     QToolButton* next{};

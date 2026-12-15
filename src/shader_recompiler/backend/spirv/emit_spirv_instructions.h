@@ -5,7 +5,10 @@
 
 #pragma once
 
+#include <array>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <sirit/sirit.h>
@@ -43,6 +46,7 @@ void EmitDemoteToHelperInvocation(EmitContext& ctx);
 void EmitBarrier(EmitContext& ctx);
 void EmitWorkgroupMemoryBarrier(EmitContext& ctx);
 void EmitDeviceMemoryBarrier(EmitContext& ctx);
+void EmitWarpSharedMemoryBarrier(EmitContext& ctx);
 void EmitBarrierVoteInit(EmitContext& ctx, u32 offset);
 void EmitBarrierVote(EmitContext& ctx, Id cond, u32 offset, u32 size);
 void EmitVotedBarrier(EmitContext& ctx, u32 offset, u32 size);
@@ -360,6 +364,7 @@ Id EmitSharedAtomicAnd32(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitSharedAtomicOr32(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitSharedAtomicXor32(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitSharedAtomicExchange32(EmitContext& ctx, Id pointer_offset, Id value);
+Id EmitSharedAtomicCompareExchange32(EmitContext& ctx, Id pointer_offset, Id comparator, Id value);
 Id EmitSharedAtomicExchange64(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitSharedAtomicExchange32x2(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitStorageAtomicIAdd32(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
@@ -658,8 +663,19 @@ void DefineSoftwareMatrixFunctions(EmitContext& ctx, const IR::Program& program)
 void PatchCooperativeHmma(std::vector<u32>& code, const CooperativeHmmaTypes& types);
 /// Whether a program's K=16 HMMA runs on 16x8x16 cooperative matrices.
 bool UsesCooperativeHmma(const Profile& profile, const IR::Program& program);
-/// Appends the shared memory of the 16x16x16 HMMA path to a program that runs it, and returns the
-/// word where it starts.
+/// Appends the shared memory of the 16x16x16 or 8x16x16 HMMA path to a program that runs it, and
+/// returns the word where it starts.
 std::optional<u32> ReserveCooperativeHmmaScratch(const Profile& profile, IR::Program& program);
+std::unordered_set<const IR::Inst*> FindChainedHmmaResults(const IR::Program& program);
+std::unordered_map<const IR::Inst*, const IR::Inst*> FindHmmaPairs(
+    const IR::Program& program, const std::unordered_set<const IR::Inst*>& chained_results);
+std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>> FindHmmaOperandSources(
+    const IR::Program& program, const std::unordered_map<const IR::Inst*, const IR::Inst*>& pairs);
+/// Whether every multiply-add is emitted after the ones it takes a matrix from (the analyses above
+/// assume it; when it does not hold the shader keeps the plain cooperative path).
+bool HmmaEmissionOrderHolds(
+    const IR::Program& program, const std::unordered_set<const IR::Inst*>& chained_results,
+    const std::unordered_map<const IR::Inst*, const IR::Inst*>& pairs,
+    const std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>>& operand_sources);
 
 } // namespace Shader::Backend::SPIRV

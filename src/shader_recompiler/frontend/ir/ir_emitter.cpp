@@ -729,6 +729,8 @@ Value IREmitter::Select(const U1& condition, const Value& true_value, const Valu
         return Inst(Opcode::SelectU32, condition, true_value, false_value);
     case Type::U64:
         return Inst(Opcode::SelectU64, condition, true_value, false_value);
+    case Type::F16:
+        return Inst(Opcode::SelectF16, condition, true_value, false_value);
     case Type::F32:
         return Inst(Opcode::SelectF32, condition, true_value, false_value);
     case Type::F64:
@@ -1442,6 +1444,12 @@ U32U64 IREmitter::SharedAtomicExchange(const U32& pointer_offset, const U32U64& 
     default:
         ThrowInvalidType(pointer_offset.Type());
     }
+}
+
+/// Stores value in shared memory if the word there equals comparator; returns the old word.
+U32 IREmitter::SharedAtomicCompareExchange(const U32& pointer_offset, const U32& comparator,
+                                           const U32& value) {
+    return Inst<U32>(Opcode::SharedAtomicCompareExchange32, pointer_offset, comparator, value);
 }
 
 U32U64 IREmitter::GlobalAtomicIAdd(const U64& pointer_offset, const U32U64& value) {

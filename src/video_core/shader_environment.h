@@ -14,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <type_traits>
+#include <utility>
 #include "common/container/unordered_map.h"
 #include <vector>
 
@@ -21,6 +22,7 @@
 #include "common/polyfill_thread.h"
 #include "common/unique_function.h"
 #include "shader_recompiler/environment.h"
+#include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ampere/instruction.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/native_lowering.h"
@@ -48,6 +50,8 @@ public:
 
     [[nodiscard]] u32 LocalMemorySize() const final;
 
+    [[nodiscard]] u32 LocalMemoryHighSize() override { return local_memory_high_size; }
+
     [[nodiscard]] u32 SharedMemorySize() const final;
 
     [[nodiscard]] std::array<u32, 3> WorkgroupSize() const final;
@@ -57,6 +61,9 @@ public:
     [[nodiscard]] u32 TranslateProgramAddress(u32 address) const override;
 
     [[nodiscard]] bool IsNativeProgram() const override;
+
+    /// False when a native program's lowering named the bound buffer's bank (InitializeNativeCode).
+    [[nodiscard]] std::optional<bool> TextureBoundBufferIsRegister() const override;
 
     [[nodiscard]] bool IsCbufStorageBufferPointer(u32 index, u32 offset) override;
 
@@ -147,6 +154,7 @@ protected:
     ::Common::unordered_map<u64, Shader::ReplaceConstant> cbuf_replacements;
 
     u32 local_memory_size{};
+    u32 local_memory_high_size{};
     u32 texture_bound{};
     u32 shared_memory_size{};
     std::array<u32, 3> workgroup_size{};
@@ -228,6 +236,41 @@ private:
 std::optional<u32> ReadNativeGuardConstant(Tegra::Engines::KeplerCompute& compute,
                                          Tegra::MemoryManager& memory, u32 bank, u32 offset);
 
+/// A cache record lacks a value its translation reads (FileEnvironment, without a guess). Not a
+/// translation error, so pipeline creation dumps no program for it: the game's draw or dispatch
+/// translates the program from live state. Where the record was made decides what becomes of it
+/// (ConclusiveFor).
+class MissingRecordedValue final : public Shader::LogicError {
+public:
+    /// `recorded_read_properties` are the record's (FileEnvironment), `dropped` whether the load
+    /// dropped the value as stale.
+    template <typename... Args>
+    explicit MissingRecordedValue(std::optional<u32> recorded_read_properties_, bool dropped_,
+                                  const char* message, Args&&... args)
+        : Shader::LogicError{message, std::forward<Args>(args)...},
+          recorded_read_properties{recorded_read_properties_}, dropped{dropped_} {}
+
+    /// Whether the record is incomplete for a host with these `read_properties`, as
+    /// FileEnvironment::LacksRecordedValue tells after this read: made where translation reads
+    /// the same values, by a build that didn't record where, or the value dropped. Otherwise the
+    /// record was made where translation reads other values, and stays for that host.
+    [[nodiscard]] bool ConclusiveFor(u32 read_properties) const noexcept {
+        return dropped || !recorded_read_properties || *recorded_read_properties == read_properties;
+    }
+
+private:
+    std::optional<u32> recorded_read_properties;
+    bool dropped;
+};
+
+/// A cache record lacks the native compute local memory layout its translation reads: made before
+/// the layout was recorded, or a precache file entry, which records no reads. The game's dispatch
+/// translates the program from live state.
+class MissingLocalMemoryLayout final : public Shader::LogicError {
+public:
+    MissingLocalMemoryLayout() : Shader::LogicError{"Uncached native local memory layout"} {}
+};
+
 /// Answers for reads a FileEnvironment has no record of (shader precache: programs from the game
 /// files, never run, converted only to fill the driver's cache). Without it a missing read is an
 /// error.
@@ -289,6 +332,12 @@ public:
 
     [[nodiscard]] u32 LocalMemorySize() const override;
 
+    [[nodiscard]] u32 LocalMemoryHighSize() override;
+    /// The recorded high allocation, which records from before it was recorded lack.
+    [[nodiscard]] std::optional<u32> RecordedLocalMemoryHighSize() const noexcept {
+        return local_memory_high_size;
+    }
+
     [[nodiscard]] u32 SharedMemorySize() const override;
 
     [[nodiscard]] u32 TextureBoundBuffer() const override;
@@ -305,6 +354,16 @@ public:
 
     void Dump(u64 pipeline_hash, u64 shader_hash) override;
 
+    /// Whether a native compute translation asked for the local memory layout the record lacks
+    [[nodiscard]] bool LacksLocalMemoryLayout() const noexcept {
+        return lacks_local_memory_layout;
+    }
+
+    /// Whether the translator asked for a value the record lacks, wherever the record was made
+    [[nodiscard]] bool AskedMissingValue() const noexcept {
+        return lacks_recorded_value || lacks_dropped_value || lacks_local_memory_layout;
+    }
+
     /// Whether the translator asked for a constant buffer value, texture or pointer classification
     /// the record lacks, while the record was made where translation reads the same values (with
     /// these `read_properties`, see Shader::HostTranslateInfo::EnvironmentReadProperties) or by a
@@ -312,7 +371,7 @@ public:
     /// record made where they differ can lack it and hold all that translation reads there. A
     /// texture classification the load dropped as stale counts wherever the record was made.
     [[nodiscard]] bool LacksRecordedValue(u32 read_properties) const noexcept {
-        return lacks_dropped_value ||
+        return lacks_dropped_value || lacks_local_memory_layout ||
                (lacks_recorded_value &&
                 (!recorded_read_properties || *recorded_read_properties == read_properties));
     }
@@ -326,6 +385,7 @@ private:
     ::Common::unordered_map<u64, Shader::ReplaceConstant> cbuf_replacements;
     std::array<u32, 3> workgroup_size{};
     u32 local_memory_size{};
+    std::optional<u32> local_memory_high_size;
     u32 shared_memory_size{};
     u32 texture_bound{};
     u32 read_lowest{};
@@ -339,6 +399,7 @@ private:
     std::vector<u32> dropped_texture_handles;
     bool lacks_recorded_value{};
     bool lacks_dropped_value{};
+    bool lacks_local_memory_layout{};
 };
 
 /// Where a pipeline is in a cache file, from its environment count to the end of its key, and a
@@ -434,6 +495,43 @@ void CheckGraphicsRecord(std::span<const u64> unique_hashes, size_t num_envs);
 /// shared memory and workgroup sizes of its environment: both are read from the same launch.
 void CheckComputeRecord(const FileEnvironment& env, u32 shared_memory_size,
                         const std::array<u32, 3>& workgroup_size);
+
+/// The refusal CheckComputeHandleBanks throws, with the bank it refused. A bound texture's bank is
+/// the launch's bound-buffer register, which the pipeline caches' lookup keys leave out, so a
+/// cached refusal of that bank is translated again when a dispatch sets a usable one
+/// (RetryableComputeHandleBank, RetryComputeHandleBankRefusal).
+class ComputeHandleBankError final : public Shader::RuntimeError {
+public:
+    explicit ComputeHandleBankError(u32 bank_)
+        : Shader::RuntimeError("Compute program reads a handle from constant buffer {}", bank_),
+          bank{bank_} {}
+
+    u32 bank;
+};
+
+/// Throws ComputeHandleBankError when a compute program's texture or image descriptor reads its
+/// handle from a constant buffer past the eight compute has (KeplerCompute::NumConstBuffers): the
+/// pipeline reads the handle from that bank of the launch's eight at dispatch time.
+void CheckComputeHandleBanks(const Shader::Info& info);
+
+/// The bound-buffer register value a CheckComputeHandleBanks refusal of `refused_bank` was made
+/// with, when another value can change it: the bank is the environment's bound buffer and that
+/// came from the launch's register. None when it came from a native program's lowering (which
+/// names the bank in the instruction) or the bank is another descriptor's (a bindless handle's,
+/// or a secondary handle's), which no register value changes.
+[[nodiscard]] std::optional<u32> RetryableComputeHandleBank(const Shader::Environment& env,
+                                                            u32 refused_bank);
+
+/// How many times a dispatch translates a refused compute program again. A retry with a usable
+/// register either is accepted or is refused for a bank the register doesn't name, which stops the
+/// retries, so the limit is only a safeguard.
+inline constexpr u32 MaxComputeHandleBankRetries = 4;
+
+/// Whether a compute program refused while the bound-buffer register was `refused_bound_buffer`
+/// (RetryableComputeHandleBank) is translated again for a dispatch that sets `bound_buffer`: only
+/// for another register that names one of compute's banks.
+[[nodiscard]] bool RetryComputeHandleBankRefusal(u32 refused_bound_buffer, u32 bound_buffer,
+                                                 u32 retries);
 
 /// Rewrites a cache file without these records (complete records LoadPipelines read from it when
 /// it was `loaded_size` bytes long), keeping every other byte, records appended since included. The

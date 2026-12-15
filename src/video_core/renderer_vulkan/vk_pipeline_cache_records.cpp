@@ -5,10 +5,77 @@
 #include <fstream>
 #include <numeric>
 
+#include "common/logging.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+#include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_records.h"
+#include "video_core/shader_cache_v2/cache_format.h"
+#include "video_core/shader_cache_v2/cache_writer.h"
 
 namespace Vulkan {
+namespace {
+
+/// Prefer candidates that keep the first record's pointers, then those that add the most.
+void OrderComputeTranslations(std::vector<CachedComputeTranslation>& candidates) {
+    if (candidates.size() < 2) {
+        return;
+    }
+    std::vector<std::vector<u64>> keys;
+    keys.reserve(candidates.size());
+    for (const CachedComputeTranslation& candidate : candidates) {
+        keys.push_back(candidate.env.MappedStoragePointerKeys());
+    }
+    std::vector<size_t> order(candidates.size());
+    std::iota(order.begin(), order.end(), size_t{0});
+    const auto keeps_first = [&](size_t index) {
+        return std::ranges::includes(keys[index], keys.front());
+    };
+    std::ranges::stable_sort(order, [&](size_t lhs, size_t rhs) {
+        const bool lhs_keeps{keeps_first(lhs)};
+        if (lhs_keeps != keeps_first(rhs)) {
+            return lhs_keeps;
+        }
+        return lhs_keeps && keys[lhs].size() > keys[rhs].size();
+    });
+    std::vector<CachedComputeTranslation> ordered;
+    ordered.reserve(candidates.size());
+    for (const size_t index : order) {
+        ordered.push_back(std::move(candidates[index]));
+    }
+    candidates = std::move(ordered);
+}
+
+/// Warns once for each translation tried before `chosen` that asked for a value its record lacks
+/// and that AddUnchosenComputeTranslations kept (neither in `incomplete` nor in `copies`, what it
+/// added this time): kept, it fails the same way at each boot.
+void WarnKeptIncompleteTranslations(const ComputePipelineCacheKey& key,
+                                    std::span<const CachedComputeTranslation> candidates,
+                                    size_t chosen, u32 read_properties,
+                                    std::span<const VideoCommon::PipelineRecord> incomplete,
+                                    std::span<const VideoCommon::PipelineRecord> copies) {
+    const auto removed = [&](const VideoCommon::PipelineRecord& record) {
+        const auto same = [&](const VideoCommon::PipelineRecord& other) {
+            return other.begin == record.begin;
+        };
+        return std::ranges::any_of(incomplete, same) || std::ranges::any_of(copies, same);
+    };
+    for (size_t index = 0; index < chosen && index < candidates.size(); ++index) {
+        const CachedComputeTranslation& candidate = candidates[index];
+        if (!candidate.env.AskedMissingValue() || removed(candidate.record)) {
+            continue;
+        }
+        const ComputePipelineLookupKey lookup = RecordLookupKey(key, candidate.env);
+        LOG_WARNING(Render_Vulkan,
+                    "Compute pipeline record shader={:#016x} pipeline={:#016x} lacks a value this "
+                    "host's translation reads and is kept: {}",
+                    lookup.key.unique_hash, lookup.key.Hash(),
+                    candidate.env.LacksRecordedValue(read_properties)
+                        ? "the order of its program's other translations is relative to it"
+                        : "it was made where translation reads other values");
+    }
+}
+
+} // Anonymous namespace
 
 std::unordered_map<u64, u8> LoadUsedPipelines(const std::filesystem::path& path, u8 max_age) {
     std::unordered_map<u64, u8> used;
@@ -31,6 +98,94 @@ std::unordered_map<u64, u8> LoadUsedPipelines(const std::filesystem::path& path,
         }
     }
     return used;
+}
+
+CachedComputeTranslation ReadCachedComputeTranslation(std::span<const u8> payload,
+                                                      VideoCommon::PipelineRecord record,
+                                                      const ComputePipelineCacheKey& key) {
+    using VideoCommon::FileEnvironment;
+    CachedComputeTranslation candidate{.env = {}, .record = record};
+    Common::UniqueFunction<void, std::istream&, FileEnvironment> read_compute{
+        [&](std::istream& file, FileEnvironment env) {
+            ComputePipelineCacheKey read_key;
+            file.read(reinterpret_cast<char*>(&read_key), sizeof(read_key));
+            if (read_key != key) {
+                throw std::ios_base::failure("Compute pipeline record has another key");
+            }
+            VideoCommon::CheckComputeRecord(env, key.shared_memory_size, key.workgroup_size);
+            candidate.env = std::move(env);
+        }};
+    Common::UniqueFunction<void, std::istream&, std::vector<FileEnvironment>> read_graphics{
+        [](std::istream&, std::vector<FileEnvironment>) {
+            throw std::ios_base::failure("Graphics pipeline in a compute record");
+        }};
+    VideoCommon::ReadPipelinePayload(payload, read_compute, read_graphics);
+    return candidate;
+}
+
+CachedComputeLoad RestoreCachedComputeLayouts(
+    const ComputePipelineCacheKey& key, std::vector<CachedComputeTranslation> candidates,
+    u32 read_properties, const TranslateCachedCompute& translate) {
+    CachedComputeLoad load;
+    const auto try_layout = [&](std::vector<CachedComputeTranslation>& translations,
+                                CachedComputeScope scope) {
+        OrderComputeTranslations(translations);
+        size_t chosen = 0;
+        auto result = CachedComputeResult::Failed;
+        for (; chosen < translations.size(); ++chosen) {
+            auto& env = translations[chosen].env;
+            result = translate(RecordLookupKey(key, env), env, scope);
+            if (result != CachedComputeResult::Failed) {
+                break;
+            }
+        }
+        if (scope != CachedComputeScope::AnyLayoutOnly || result != CachedComputeResult::ExactLayout) {
+            ++load.layouts;
+            const size_t incomplete_before = load.incomplete.size();
+            const size_t copies_before = load.copies.size();
+            AddUnchosenComputeTranslations(translations, chosen, read_properties, load.incomplete,
+                                           load.copies);
+            WarnKeptIncompleteTranslations(
+                key, translations, chosen, read_properties,
+                std::span{load.incomplete}.subspan(incomplete_before),
+                std::span{load.copies}.subspan(copies_before));
+        }
+        return result;
+    };
+
+    if (candidates.empty()) {
+        return load;
+    }
+    const auto first_layout = RecordLookupKey(key, candidates.front().env);
+    if (std::ranges::all_of(candidates, [&](const auto& candidate) {
+            return RecordLookupKey(key, candidate.env) == first_layout;
+        })) {
+        try_layout(candidates, CachedComputeScope::EitherLayout);
+        return load;
+    }
+    // A shared pipeline keeps the original pointer preference across all its records.
+    if (try_layout(candidates, CachedComputeScope::AnyLayoutOnly) != CachedComputeResult::ExactLayout) {
+        return load;
+    }
+    std::ranges::sort(candidates, {}, [](const auto& candidate) { return candidate.record.begin; });
+
+    std::unordered_map<ComputePipelineLookupKey, size_t> group_indices;
+    std::vector<std::vector<CachedComputeTranslation>> groups;
+    for (auto& candidate : candidates) {
+        const auto layout = RecordLookupKey(key, candidate.env);
+        const auto [it, inserted] = group_indices.try_emplace(layout, groups.size());
+        if (inserted) {
+            groups.emplace_back();
+        }
+        groups[it->second].push_back(std::move(candidate));
+    }
+    for (auto& translations : groups) {
+        if (try_layout(translations, CachedComputeScope::ExactLayoutOnly) ==
+            CachedComputeResult::Cancelled) {
+            break;
+        }
+    }
+    return load;
 }
 
 void AddUnchosenComputeTranslations(std::span<const CachedComputeTranslation> candidates,
@@ -113,6 +268,14 @@ void AddIncompleteGraphics(std::span<const std::pair<u64, VideoCommon::PipelineR
         }
         removed.push_back(record);
     }
+}
+
+void RemoveIncompletePrebuild(VideoCommon::ShaderCacheV2::CacheWriter& writer, u64 record_key,
+                              u64 pipeline_hash, std::unordered_set<u64>& incomplete_prebuilds) {
+    using VideoCommon::ShaderCacheV2::RecordKind;
+    writer.Append(RecordKind::Tombstone, record_key,
+                  VideoCommon::ShaderCacheV2::TombstonePayload(RecordKind::Graphics));
+    incomplete_prebuilds.insert(pipeline_hash);
 }
 
 } // namespace Vulkan

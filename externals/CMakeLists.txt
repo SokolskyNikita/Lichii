@@ -157,9 +157,10 @@ if (ENABLE_LIBUSB)
     add_subdirectory(libusb)
 endif()
 
-# SDL's Switch 2 controller driver needs libusb, which the prebuilt Windows SDL3 and Homebrew's
-# SDL3 (used on macOS) are built without
-if (ENABLE_LIBUSB AND ((MSVC AND LICHII_USE_BUNDLED_SDL3) OR APPLE))
+# The prebuilt SDL3 lacks the raw Switch 2 rumble path and, on Windows, libusb too.
+# Linux needs the libusb enumeration fix even without RenHDrum (#3350).
+# Homebrew's SDL3 (used on macOS) has no libusb, which SDL's Switch 2 controller driver needs.
+if (ENABLE_LIBUSB AND ((LICHII_USE_BUNDLED_SDL3 AND (MSVC OR LINUX)) OR APPLE))
     message(STATUS "Building SDL3 with libusb for Switch 2 controllers")
     # With a system libusb, libusb::usb is local to externals/libusb. Find it again here: SDL links that target.
     if (NOT TARGET libusb::usb)

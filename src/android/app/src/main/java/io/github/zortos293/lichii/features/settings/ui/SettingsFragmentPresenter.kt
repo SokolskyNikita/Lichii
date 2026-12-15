@@ -515,6 +515,7 @@ class SettingsFragmentPresenter(
             add(IntSetting.MEMORY_LAYOUT.key)
             add(BooleanSetting.USE_CUSTOM_CPU_TICKS.key)
             add(IntSetting.CPU_TICKS.key)
+            add(BooleanSetting.YIELD_BACKOFF.key)
 
             if (!NativeConfig.isPerGameConfigLoaded()) {
                 add(HeaderSetting(R.string.network))
@@ -527,7 +528,12 @@ class SettingsFragmentPresenter(
     // TODO(crueter): sub-submenus?
     private fun addGraphicsSettings(sl: ArrayList<SettingsItem>) {
         sl.apply {
-            add(IntSetting.RENDERER_RESOLUTION.key)
+            val programId = settingsViewModel.game?.programId
+            if (programId != null && NativeConfig.isResolutionScaleLocked(programId)) {
+                add(HeaderSetting(R.string.renderer_resolution_locked))
+            } else {
+                add(IntSetting.RENDERER_RESOLUTION.key)
+            }
             add(IntSetting.RENDERER_VSYNC.key)
             add(IntSetting.RENDERER_SCALING_FILTER.key)
             if (isSharpnessScalingFilterSelected()) {

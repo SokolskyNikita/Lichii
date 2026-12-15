@@ -22,45 +22,45 @@
 #include <QBuffer>
 #include <QByteArray>
 #include <QDateTime>
-#include <QDialog>
 #include <QDialogButtonBox>
+#include <QFontDatabase>
+#include <QHBoxLayout>
 #include <QIcon>
 #include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QPainter>
+#include <QPainterPath>
 #include <QPixmap>
+#include <QPushButton>
+#include <QStyledItemDelegate>
 #include <QVBoxLayout>
 #include <QtConcurrent/QtConcurrentRun>
 
 #include "common/httplib.h"
 #include "common/logging.h"
 #include "common/net/ca_store.h"
+#include "common/scm_rev.h"
 #include "common/string_util.h"
+#include "lichii/game/artwork_image.h"
+#include "lichii/spotlight/dialog.h"
+#include "lichii/spotlight/theme.h"
+#include "lichii/spotlight/widgets.h"
+#include "lichii/util/steamgriddb.h"
 #include "qt_common/config/uisettings.h"
 
 namespace {
 
-constexpr int IconTargetSize = 256;
 constexpr int MinCandidateScore = 300;
 constexpr std::size_t MaxIconDownloads = 3;
 constexpr std::size_t MaxSgdbChoices = 8;
 
 std::vector<u8> EncodeSquareIcon(const QImage& source) {
-    if (source.isNull()) {
+    const QImage img = ArtworkImage::SquareIcon(source);
+    if (img.isNull()) {
         return {};
-    }
-    QImage img = source.convertToFormat(QImage::Format_RGBA8888);
-    if (img.width() != IconTargetSize || img.height() != IconTargetSize) {
-        img = img.scaled(IconTargetSize, IconTargetSize, Qt::KeepAspectRatioByExpanding,
-                         Qt::SmoothTransformation);
-        if (img.width() > IconTargetSize || img.height() > IconTargetSize) {
-            const int x = (img.width() - IconTargetSize) / 2;
-            const int y = img.height() > img.width() ? (img.height() - IconTargetSize) / 3
-                                                     : (img.height() - IconTargetSize) / 2;
-            img = img.copy(x, y, IconTargetSize, IconTargetSize);
-        }
     }
     QByteArray encoded;
     QBuffer buffer(&encoded);
@@ -162,7 +162,6 @@ constexpr std::chrono::seconds PrimarySourceDeadline{5};
 constexpr std::chrono::milliseconds ConnectTimeout{5000};
 constexpr std::chrono::milliseconds ReadTimeout{8000};
 constexpr std::string_view IconSiteHost = "https://switchiconshowdown.com";
-constexpr std::string_view SgdbApiBase = "https://www.steamgriddb.com/api/v2";
 
 bool IsAllowedIconHost(std::string_view host) {
     return host == "switchiconshowdown.com" || host == "steamgriddb.com" ||
@@ -179,7 +178,7 @@ struct HttpResult {
 
 // Every request shares one deadline and cancel flag, so a whole search can never run past it.
 HttpResult HttpGet(const std::string& full_url, std::chrono::steady_clock::time_point deadline,
-                   const std::atomic_bool& cancel, const std::string& bearer_token = {}) {
+                   const std::atomic_bool& cancel) {
     using namespace std::chrono;
     HttpResult result;
     if (cancel) {
@@ -213,10 +212,8 @@ HttpResult HttpGet(const std::string& full_url, std::chrono::steady_clock::time_
         client.set_max_timeout(remaining);
         client.set_follow_location(true);
         Common::Net::ConfigureCaStore(client);
-        httplib::Headers headers{{"User-Agent", "Lichii"}};
-        if (!bearer_token.empty()) {
-            headers.emplace("Authorization", "Bearer " + bearer_token);
-        }
+        const httplib::Headers headers{
+            {"User-Agent", fmt::format("Lichii/{}", Common::g_build_version)}};
         // Stops a download in progress as soon as cancel is set, not only at the deadline.
         auto res = client.Get(path, headers, [&cancel](size_t, size_t) { return !cancel.load(); });
         if (!res) {
@@ -299,28 +296,36 @@ std::vector<IconCandidate> ParseSearchResults(const std::string& html) {
     return out;
 }
 
-std::string UrlEncodePathSegment(std::string value) {
-    std::ranges::replace(value, '/', ' ');
-    std::ranges::replace(value, '\\', ' ');
-    auto encoded = UrlEncode(value);
-    boost::replace_all(encoded, "+", "%20");
-    return encoded;
-}
-
-// Icon image URLs from a SteamGridDB response, best size first.
-std::vector<std::string> ParseSgdbIconUrls(const std::string& body) {
+std::vector<std::string> ParseSgdbIconUrls(const std::string& body, bool prefer_resolution = false) {
     std::vector<std::string> urls;
     const auto json = nlohmann::json::parse(body, nullptr, false);
     if (json.is_discarded() || !json.is_object() || !json.contains("data") ||
         !json["data"].is_array()) {
         return urls;
     }
+    std::vector<std::pair<std::string, double>> matches;
     for (const auto& item : json["data"]) {
-        if (urls.size() >= MaxSgdbChoices) {
-            break;
-        }
         if (item.is_object() && item.contains("url") && item["url"].is_string()) {
-            urls.push_back(item["url"].get<std::string>());
+            const auto width = item.find("width");
+            const auto height = item.find("height");
+            const double side = width != item.end() && width->is_number() &&
+                                        height != item.end() && height->is_number()
+                                    ? std::min(width->get<double>(), height->get<double>())
+                                    : 0.0;
+            matches.emplace_back(item["url"].get<std::string>(), side);
+            if (!prefer_resolution && matches.size() == MaxSgdbChoices) {
+                break;
+            }
+        }
+    }
+    if (prefer_resolution) {
+        std::stable_sort(matches.begin(), matches.end(),
+                         [](const auto& a, const auto& b) { return a.second > b.second; });
+    }
+    for (auto& [url, side] : matches) {
+        urls.push_back(std::move(url));
+        if (urls.size() == MaxSgdbChoices) {
+            break;
         }
     }
     return urls;
@@ -474,38 +479,43 @@ IconSearchResult RunIconSearch(const std::string& raw_query, u64 tid, const std:
             return out;
         }
 
-        // Fallback: SteamGridDB, which needs the user's API key.
-        if (api_key.empty()) {
-            out.status = primary == IconSearchStatus::NotFound ? IconSearchStatus::NeedsApiKey
-                                                               : primary;
-            out.error = primary_error;
-            return out;
-        }
+        // Fallback: SteamGridDB, with the user's API key or through the proxy.
         const auto sgdb_get = [&](const std::string& path) {
-            return HttpGet(std::string{SgdbApiBase} + path, deadline, cancel, api_key);
+            return SteamGridDb::Get(path, api_key, deadline, cancel);
         };
-        const auto search = sgdb_get("/search/autocomplete/" + UrlEncodePathSegment(search_name));
-        if (search.status != HttpStatus::Ok) {
-            out.status = to_status(search);
+        const auto sgdb_status = [](const SteamGridDb::Response& res) {
+            switch (res.status) {
+            case SteamGridDb::Status::NotFound:
+                return IconSearchStatus::NotFound;
+            case SteamGridDb::Status::BadApiKey:
+                return IconSearchStatus::BadApiKey;
+            case SteamGridDb::Status::Cancelled:
+                return IconSearchStatus::Cancelled;
+            case SteamGridDb::Status::Timeout:
+            case SteamGridDb::Status::RateLimited:
+                return IconSearchStatus::Timeout;
+            default:
+                return IconSearchStatus::NetworkError;
+            }
+        };
+        const auto search = sgdb_get(SteamGridDb::AutocompletePath(SteamGridDb::SearchTerm(search_name)));
+        if (search.status != SteamGridDb::Status::Ok) {
+            out.status = sgdb_status(search);
             out.error = search.detail;
             return out;
         }
-        const auto parsed = nlohmann::json::parse(search.body, nullptr, false);
-        int game_id = 0;
-        if (!parsed.is_discarded() && parsed.is_object() && parsed.contains("data") &&
-            parsed["data"].is_array() && !parsed["data"].empty() &&
-            parsed["data"][0].is_object() && parsed["data"][0].contains("id") &&
-            parsed["data"][0]["id"].is_number_integer()) {
-            game_id = parsed["data"][0]["id"].get<int>();
-        }
+        const auto matches = SteamGridDb::ParseSearch(search.body);
+        // Switch 2 program IDs start with 04; their titles are often remakes of an older game.
+        const int best = SteamGridDb::BestMatch(matches, search_name, (tid >> 56) == 0x04);
+        const int game_id = best < 0 ? 0 : matches[best].id;
         if (game_id <= 0) {
             out.status = IconSearchStatus::NotFound;
             return out;
         }
         const auto icons =
             sgdb_get(fmt::format("/icons/game/{}?dimensions=256,512&mimes=image/png", game_id));
-        if (icons.status != HttpStatus::Ok) {
-            out.status = to_status(icons);
+        if (icons.status != SteamGridDb::Status::Ok) {
+            out.status = sgdb_status(icons);
             out.error = icons.detail;
             return out;
         }
@@ -546,134 +556,77 @@ IconSearchResult RunIconSearch(const std::string& raw_query, u64 tid, const std:
 } // namespace
 
 ArtworkLookupResult LookUpSteamGridDbArtwork(const std::string& title, const std::string& api_key,
-                                             const std::atomic_bool& cancel, bool prefer_newest) {
+                                             const std::atomic_bool& cancel, bool prefer_newest,
+                                             SteamGridDbArt art, int game_id) {
     ArtworkLookupResult out;
-    // A trailing "(2026)" is not part of the name SteamGridDB knows; it says which release.
-    std::string search_title = title;
-    int wanted_year = 0;
-    if (const auto open = search_title.rfind('(');
-        open != std::string::npos && open > 0 && search_title.ends_with(')')) {
-        const std::string inner = search_title.substr(open + 1, search_title.size() - open - 2);
-        if (inner.size() == 4 && std::ranges::all_of(inner, [](unsigned char c) {
-                return std::isdigit(c) != 0;
-            })) {
-            wanted_year = std::stoi(inner);
-            search_title.erase(open);
-            while (!search_title.empty() &&
-                   std::isspace(static_cast<unsigned char>(search_title.back()))) {
-                search_title.pop_back();
-            }
-        }
-    }
-    if (title.empty() || search_title.empty() || api_key.empty()) {
+    const std::string search_term = SteamGridDb::SearchTerm(title);
+    if (game_id <= 0 && search_term.empty()) {
         out.status = ArtworkLookupStatus::NotFound;
         return out;
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
-    const auto failed = [&out](const HttpResult& res) {
-        out.status = res.status == HttpStatus::Unauthorized ? ArtworkLookupStatus::BadApiKey
-                     : res.status == HttpStatus::Cancelled  ? ArtworkLookupStatus::Cancelled
-                                                            : ArtworkLookupStatus::NetworkError;
-        out.detail = res.detail;
+    // API answers wait out a rate limit hold; only the image downloads have a deadline.
+    const auto no_deadline = std::chrono::steady_clock::time_point::max();
+    const auto failed = [&out](SteamGridDb::Status status, std::string detail) {
+        switch (status) {
+        case SteamGridDb::Status::BadApiKey:
+            out.status = ArtworkLookupStatus::BadApiKey;
+            break;
+        case SteamGridDb::Status::Cancelled:
+            out.status = ArtworkLookupStatus::Cancelled;
+            break;
+        case SteamGridDb::Status::ProxyUnavailable:
+            out.status = ArtworkLookupStatus::ProxyUnavailable;
+            break;
+        default:
+            out.status = ArtworkLookupStatus::NetworkError;
+            break;
+        }
+        out.detail = std::move(detail);
         return out;
     };
-    const auto sgdb_get = [&](const std::string& path) {
-        return HttpGet(std::string{SgdbApiBase} + path, deadline, cancel, api_key);
-    };
     try {
-        const auto search =
-            sgdb_get("/search/autocomplete/" + UrlEncodePathSegment(search_title));
-        if (search.status != HttpStatus::Ok) {
-            return failed(search);
-        }
-        // The first autocomplete entry is SteamGridDB's best match. Entries with the same name
-        // are other releases of it (an original and its remake); the year picks between them.
-        struct Entry {
-            int id{};
-            std::string name;
-            int year{};
-            s64 release{};
-        };
-        std::vector<Entry> entries;
-        const auto parsed = nlohmann::json::parse(search.body, nullptr, false);
-        if (!parsed.is_discarded() && parsed.is_object() && parsed.contains("data") &&
-            parsed["data"].is_array()) {
-            for (const auto& item : parsed["data"]) {
-                if (!item.is_object() || !item.contains("id") || !item["id"].is_number_integer()) {
-                    continue;
-                }
-                Entry entry{.id = item["id"].get<int>()};
-                if (item.contains("name") && item["name"].is_string()) {
-                    entry.name = item["name"].get<std::string>();
-                }
-                if (item.contains("release_date") && item["release_date"].is_number_integer()) {
-                    entry.release = item["release_date"].get<s64>();
-                    entry.year =
-                        QDateTime::fromSecsSinceEpoch(entry.release).toUTC().date().year();
-                }
-                entries.push_back(std::move(entry));
-            }
-        }
-        const auto simple_name = [](const std::string& name) {
-            std::string out_name;
-            for (const unsigned char c : name) {
-                if (std::isalnum(c)) {
-                    out_name += static_cast<char>(std::tolower(c));
-                }
-            }
-            return out_name;
-        };
-        int game_id = 0;
-        if (!entries.empty()) {
-            const Entry* chosen = &entries.front();
-            const std::string best_name = simple_name(chosen->name);
-            const std::string searched_name = simple_name(search_title);
-            // The year only picks between releases of the game: an entry of that year with
-            // another name is a different game.
-            const Entry* same_name_in_year = nullptr;
-            const Entry* searched_name_in_year = nullptr;
-            if (wanted_year != 0) {
-                for (const auto& entry : entries) {
-                    const std::string name = simple_name(entry.name);
-                    // Names with no ASCII letters or digits (Japanese-only) all match each other.
-                    if (entry.year != wanted_year || name.empty()) {
-                        continue;
-                    }
-                    if (!same_name_in_year && name == best_name) {
-                        same_name_in_year = &entry;
-                    }
-                    if (!searched_name_in_year && name == searched_name) {
-                        searched_name_in_year = &entry;
-                    }
-                }
-            }
-            if (same_name_in_year || searched_name_in_year) {
-                chosen = same_name_in_year ? same_name_in_year : searched_name_in_year;
-            } else if (prefer_newest && !best_name.empty()) {
-                for (const auto& entry : entries) {
-                    if (simple_name(entry.name) == best_name && entry.release > chosen->release) {
-                        chosen = &entry;
-                    }
-                }
-            }
-            game_id = chosen->id;
-        }
         if (game_id <= 0) {
-            out.status = ArtworkLookupStatus::NotFound;
-            return out;
-        }
-        // Square grids first, then icons.
-        for (const auto& list_path :
-             {fmt::format("/grids/game/{}?dimensions=512x512,1024x1024", game_id),
-              fmt::format("/icons/game/{}", game_id)}) {
-            const auto list = sgdb_get(list_path);
-            if (list.status != HttpStatus::Ok) {
-                return failed(list);
+            const auto search =
+                SteamGridDb::Get(SteamGridDb::AutocompletePath(search_term), api_key, no_deadline, cancel);
+            if (search.status == SteamGridDb::Status::NotFound) {
+                out.status = ArtworkLookupStatus::NotFound;
+                return out;
             }
-            for (const auto& url : ParseSgdbIconUrls(list.body)) {
+            if (search.status != SteamGridDb::Status::Ok) {
+                return failed(search.status, search.detail);
+            }
+            const auto matches = SteamGridDb::ParseSearch(search.body);
+            const int best = SteamGridDb::BestMatch(matches, title, prefer_newest);
+            if (best < 0) {
+                out.status = ArtworkLookupStatus::NotFound;
+                return out;
+            }
+            game_id = matches[best].id;
+        }
+        const std::vector<std::string> list_paths =
+            art == SteamGridDbArt::Hero
+                ? std::vector{fmt::format("/heroes/game/{}?dimensions=1920x620,3840x1240,1600x650"
+                                          "&types=static&nsfw=false&humor=false",
+                                          game_id)}
+                : std::vector{fmt::format("/grids/game/{}?dimensions=512x512,1024x1024&types=static",
+                                          game_id),
+                              fmt::format("/icons/game/{}", game_id)};
+        for (const auto& list_path : list_paths) {
+            const auto list = SteamGridDb::Get(list_path, api_key, no_deadline, cancel);
+            if (list.status == SteamGridDb::Status::NotFound) {
+                continue;
+            }
+            if (list.status != SteamGridDb::Status::Ok) {
+                return failed(list.status, list.detail);
+            }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+            for (const auto& url : ParseSgdbIconUrls(list.body, true)) {
                 const auto image = HttpGet(url, deadline, cancel);
                 if (image.status == HttpStatus::Cancelled || image.status == HttpStatus::Timeout) {
-                    return failed(image);
+                    return failed(image.status == HttpStatus::Cancelled
+                                      ? SteamGridDb::Status::Cancelled
+                                      : SteamGridDb::Status::Timeout,
+                                  image.detail);
                 }
                 QImage decoded;
                 if (image.status == HttpStatus::Ok &&
@@ -709,7 +662,7 @@ void IconSearch::Start(const QString& name, u64 title_id) {
     const std::string query = name.trimmed().toStdString();
     if (query.empty() && title_id == 0) {
         QMessageBox::information(parent_widget, tr("Find Icon"),
-                                 tr("Please enter a game name first so the icon can be found."));
+                                 tr("Enter a game name first so the icon can be found."));
         return;
     }
     last_name = name;
@@ -726,26 +679,97 @@ bool IconSearch::IsRunning() const {
     return watcher.isRunning();
 }
 
+namespace {
+
+// A choice in Choose an Icon: the icon on a dark plate above its number.
+class IconChoiceDelegate final : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+
+    QSize sizeHint(const QStyleOptionViewItem&, const QModelIndex&) const override {
+        return {154, 176};
+    }
+
+    void paint(QPainter* painter, const QStyleOptionViewItem& option,
+               const QModelIndex& index) const override {
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing);
+        const QRectF tile = QRectF(option.rect).adjusted(0.5, 0.5, -10.5, -10.5);
+        const bool selected = option.state & QStyle::State_Selected;
+        const bool hovered = option.state & QStyle::State_MouseOver;
+        painter->setPen(QPen(selected  ? Spotlight::Color::Accent()
+                             : hovered ? Spotlight::Color::Stroke()
+                                       : Spotlight::Color::StrokeSubtle(),
+                             1));
+        painter->setBrush(selected ? Spotlight::Color::AccentSoft() : Spotlight::Color::FillFaint());
+        painter->drawRoundedRect(tile, 15, 15);
+        const QRectF plate(tile.left() + 7, tile.top() + 7, 128, 128);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(Spotlight::Color::Window());
+        painter->drawRoundedRect(plate, 10, 10);
+        const QPixmap pixmap = index.data(Qt::DecorationRole)
+                                   .value<QIcon>()
+                                   .pixmap(QSize(128, 128), painter->device()->devicePixelRatioF());
+        if (!pixmap.isNull()) {
+            QSizeF size = pixmap.deviceIndependentSize();
+            size.scale(plate.size(), Qt::KeepAspectRatio);
+            QPainterPath clip;
+            clip.addRoundedRect(plate, 10, 10);
+            painter->setClipPath(clip);
+            painter->drawPixmap(
+                QRectF(plate.center() - QPointF(size.width(), size.height()) / 2, size), pixmap,
+                QRectF(QPointF{}, pixmap.size()));
+            painter->setClipping(false);
+        }
+        painter->setFont(Spotlight::Font(12, 600));
+        painter->setPen(Spotlight::Color::Text());
+        painter->drawText(QRectF(tile.left(), plate.bottom() + 4, tile.width(), 20),
+                          Qt::AlignCenter, index.data(Qt::DisplayRole).toString());
+        if (option.state & QStyle::State_HasFocus && Spotlight::HasKeyboardFocus(option.widget)) {
+            painter->setPen(QPen(Spotlight::Color::Text(), 1));
+            painter->setBrush(Qt::NoBrush);
+            painter->drawRoundedRect(tile.adjusted(-1, -1, 1, 1), 16, 16);
+        }
+        painter->restore();
+    }
+};
+
+QLabel* SecondaryLabel(const QString& text, QWidget* parent, int weight = 400) {
+    auto* label = new QLabel(text, parent);
+    label->setFont(Spotlight::Font(13, weight));
+    label->setWordWrap(true);
+    Spotlight::SetTextColor(label, Spotlight::Color::TextSecondary());
+    return label;
+}
+
+} // namespace
+
 int IconSearch::ChooseIcon(const std::vector<std::vector<u8>>& choices) {
     if (choices.size() == 1) {
         return 0;
     }
-    QDialog dialog(parent_widget);
+    Spotlight::Dialog dialog(parent_widget);
     dialog.setWindowTitle(tr("Choose an Icon"));
+    dialog.SetSubtitle(tr("SteamGridDB has several icons for this game. Pick one:"));
+    dialog.SetIcon(u"image", Spotlight::Color::Accent());
     auto* layout = new QVBoxLayout(&dialog);
-    layout->addWidget(
-        new QLabel(tr("SteamGridDB has several icons for this game. Pick one:"), &dialog));
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(14);
     auto* list = new QListWidget(&dialog);
     list->setViewMode(QListView::IconMode);
     list->setIconSize(QSize(128, 128));
     list->setResizeMode(QListView::Adjust);
     list->setMovement(QListView::Static);
-    list->setSpacing(8);
+    list->setUniformItemSizes(true);
+    list->setMouseTracking(true);
+    list->setFrameShape(QFrame::NoFrame);
+    list->setStyleSheet(QStringLiteral("QListWidget { background: transparent; border: 0; }"));
+    list->setItemDelegate(new IconChoiceDelegate(list));
     list->setSelectionMode(QAbstractItemView::SingleSelection);
     for (std::size_t i = 0; i < choices.size(); ++i) {
         QPixmap map;
         if (map.loadFromData(choices[i].data(), static_cast<uint>(choices[i].size()))) {
-            auto* item = new QListWidgetItem(QIcon(map), QString::number(i + 1));
+            auto* item = new QListWidgetItem(QIcon(map), tr("Icon %1").arg(i + 1));
             item->setData(Qt::UserRole, static_cast<int>(i));
             list->addItem(item);
         }
@@ -758,43 +782,48 @@ int IconSearch::ChooseIcon(const std::vector<std::vector<u8>>& choices) {
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     connect(list, &QListWidget::itemDoubleClicked, &dialog, &QDialog::accept);
-    layout->addWidget(list);
+    layout->addWidget(list, 1);
+    layout->addWidget(SecondaryLabel(tr("Double-click an icon to accept it."), &dialog));
+    layout->addSpacing(6);
     layout->addWidget(buttons);
-    dialog.resize(520, 420);
+    dialog.resize(492, 316);
     if (dialog.exec() != QDialog::Accepted || list->currentItem() == nullptr) {
         return -1;
     }
     return list->currentItem()->data(Qt::UserRole).toInt();
 }
 
-bool IconSearch::AskForApiKey(bool missing) {
-    QString text = missing ? tr("No matching icon was found on switchiconshowdown.com. A "
-                                "SteamGridDB API key enables a fallback search.")
-                           : tr("SteamGridDB rejected the saved API key.");
-    if (UISettings::values.steamgriddb_api_key.GetValue().empty()) {
-        text += QStringLiteral("<br><br>") +
-                tr("Create a free key on the <a href=\"%1\">SteamGridDB API preferences</a> page.")
-                    .arg(QStringLiteral("https://www.steamgriddb.com/profile/preferences/api"));
-    }
-    QDialog dialog(parent_widget);
+bool IconSearch::AskForApiKey() {
+    Spotlight::Dialog dialog(parent_widget);
     dialog.setWindowTitle(tr("SteamGridDB API Key"));
+    dialog.SetIcon(u"key", Spotlight::Color::Accent());
     auto* layout = new QVBoxLayout(&dialog);
-    auto* label = new QLabel(text, &dialog);
-    label->setTextFormat(Qt::RichText);
-    label->setOpenExternalLinks(true);
-    label->setWordWrap(true);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(14);
+    layout->addWidget(SecondaryLabel(
+        tr("SteamGridDB rejected the saved API key. Clear it to search without a key."), &dialog));
+    auto* field = new QVBoxLayout;
+    field->setSpacing(8);
+    auto* label = SecondaryLabel(tr("API key"), &dialog, 600);
     auto* key_edit = new QLineEdit(
         QString::fromStdString(UISettings::values.steamgriddb_api_key.GetValue()), &dialog);
     key_edit->setEchoMode(QLineEdit::Password);
-    key_edit->setPlaceholderText(tr("API key"));
+    key_edit->setPlaceholderText(tr("Empty: search without a key"));
+    key_edit->setFixedHeight(40);
+    QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    mono.setPixelSize(14);
+    key_edit->setFont(mono);
+    label->setBuddy(key_edit);
+    field->addWidget(label);
+    field->addWidget(key_edit);
+    layout->addLayout(field);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    layout->addWidget(label);
-    layout->addWidget(key_edit);
+    layout->addSpacing(6);
     layout->addWidget(buttons);
-    dialog.setMinimumWidth(420);
-    if (dialog.exec() != QDialog::Accepted || key_edit->text().trimmed().isEmpty()) {
+    dialog.setFixedWidth(518);
+    if (dialog.exec() != QDialog::Accepted) {
         return false;
     }
     UISettings::values.steamgriddb_api_key.SetValue(key_edit->text().trimmed().toStdString());
@@ -836,9 +865,8 @@ void IconSearch::OnFinished() {
         message = tr("No matching icon was found on switchiconshowdown.com or SteamGridDB. Try a "
                      "different game name or choose an icon file.");
         break;
-    case IconSearchStatus::NeedsApiKey:
     case IconSearchStatus::BadApiKey:
-        if (AskForApiKey(result.status == IconSearchStatus::NeedsApiKey)) {
+        if (AskForApiKey()) {
             Start(last_name, last_title_id);
         }
         return;
@@ -848,13 +876,13 @@ void IconSearch::OnFinished() {
                       .arg(SearchDeadline.count());
         break;
     case IconSearchStatus::NetworkError:
-        message = tr("Could not reach the icon sources (%1). Check your connection and try again.")
-                      .arg(QString::fromStdString(result.error));
+        LOG_WARNING(Frontend, "Could not reach the icon sources: {}", result.error);
+        message = tr("Could not reach the icon sources. Check your connection and try again.");
         break;
     case IconSearchStatus::Cancelled:
         return;
     case IconSearchStatus::InternalError:
-        message = tr("Searching for an icon failed unexpectedly: %1")
+        message = tr("Searching for an icon failed unexpectedly: %1.")
                       .arg(QString::fromStdString(result.error));
         break;
     }

@@ -168,7 +168,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                     } else {
                         VideoCommon::Count(acquire_stats.front_sleeps);
                         last_wait = WaitEnd::SleepTimedOut;
-                        woken = wake.Sleep(std::chrono::microseconds{500});
+                        woken = wake.Sleep(std::chrono::microseconds{150});
                     }
                     if (woken) {
                         VideoCommon::Count(acquire_stats.front_woken);
@@ -305,8 +305,13 @@ void ThreadManager::FlushAndInvalidateRegion(DAddr addr, u64 size, bool is_async
         } else {
             auto& gpu = system.GPU();
             const u64 fence = gpu.RequestFlush(addr, size);
+            if (fence == 0) {
+                return;
+            }
             TickGPU(is_async);
-            gpu.WaitForSyncOperation(fence);
+            if (!gpu.WaitForSyncOperation(fence)) {
+                return;
+            }
         }
     }
     rasterizer->OnCacheInvalidation(addr, size);

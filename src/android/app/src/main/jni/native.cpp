@@ -29,6 +29,7 @@
 #include <android/api-level.h>
 #include <android/native_window_jni.h>
 #include <common/fs/fs.h>
+#include <core/file_sys/common_funcs.h>
 #include <core/file_sys/patch_manager.h>
 #include <core/file_sys/savedata_factory.h>
 #include <core/loader/nro.h>
@@ -238,7 +239,8 @@ void EmulationSession::ConfigureFilesystemProvider(const std::string& filepath) 
 
     u64 program_id = 0;
     const auto res2 = loader->ReadProgramId(program_id);
-    if (res2 == Loader::ResultStatus::Success && file_type == Loader::FileType::NCA) {
+    if (res2 == Loader::ResultStatus::Success && file_type == Loader::FileType::NCA &&
+        FileSys::IsBaseApplicationTitleID(program_id)) {
         m_manual_provider->AddEntry(FileSys::TitleType::Application,
                                     FileSys::GetCRTypeFromNCAType(FileSys::NCA{file}.GetType()),
                                     program_id, file);
@@ -338,7 +340,14 @@ Core::SystemResultStatus EmulationSession::InitializeEmulation(const std::string
     // Complete initialization.
     m_system.GPU().Start();
     m_system.GetCpuManager().OnGpuReady();
-    m_system.RegisterExitCallback([&] { HaltEmulation(); });
+    m_system.RegisterExitCallback([&] {
+        if (m_system.GPU().HasSyncRequestFailed()) {
+            m_is_running = false;
+            m_cv.notify_one();
+            return;
+        }
+        HaltEmulation();
+    });
 
     m_system.RegisterApplicationChangedCallback(
         [&](u64 changed_program_id) { RequestDiskShaderCacheReload(changed_program_id); });
@@ -372,11 +381,14 @@ void EmulationSession::ShutdownEmulation() {
 
     // Shutdown the main emulated process
     if (m_load_result == Core::SystemResultStatus::Success) {
+        const auto result = m_system.GPU().HasSyncRequestFailed()
+                                ? Core::SystemResultStatus::ErrorVideoCore
+                                : Core::SystemResultStatus::Success;
         m_system.DetachDebugger();
         m_system.ShutdownMainProcess();
         m_load_result = Core::SystemResultStatus::ErrorNotInitialized;
         m_window.reset();
-        OnEmulationStopped(Core::SystemResultStatus::Success);
+        OnEmulationStopped(result);
         return;
     }
 
@@ -461,7 +473,9 @@ void EmulationSession::ReloadDiskShaderCache(u64 program_id) {
     const bool was_paused = m_is_paused;
 
     m_system.Pause();
-    m_system.GPU().WaitForIdle();
+    if (!m_system.GPU().WaitForIdle()) {
+        return;
+    }
     m_system.GPU().ObtainContext();
 
     LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
@@ -1321,7 +1335,6 @@ jboolean Java_io_github_zortos293_lichii_NativeLibrary_GetDebugKnobAt(JNIEnv* en
 
 void Java_io_github_zortos293_lichii_NativeLibrary_setTurboSpeedLimit(JNIEnv *env, jobject jobj, jboolean enabled) {
     if (enabled) {
-        Settings::values.use_speed_limit.SetValue(true);
         Settings::SetSpeedMode(Settings::SpeedMode::Turbo);
     } else {
         Settings::SetSpeedMode(Settings::SpeedMode::Standard);
@@ -1330,7 +1343,6 @@ void Java_io_github_zortos293_lichii_NativeLibrary_setTurboSpeedLimit(JNIEnv *en
 
 void Java_io_github_zortos293_lichii_NativeLibrary_setSlowSpeedLimit(JNIEnv *env, jobject jobj, jboolean enabled) {
     if (enabled) {
-        Settings::values.use_speed_limit.SetValue(true);
         Settings::SetSpeedMode(Settings::SpeedMode::Slow);
     } else {
         Settings::SetSpeedMode(Settings::SpeedMode::Standard);
@@ -1338,18 +1350,20 @@ void Java_io_github_zortos293_lichii_NativeLibrary_setSlowSpeedLimit(JNIEnv *env
 }
 
 void Java_io_github_zortos293_lichii_NativeLibrary_setStandardSpeedLimit(JNIEnv *env, jobject jobj, jboolean enabled) {
-    Settings::values.use_speed_limit.SetValue(enabled);
+    Settings::SetSpeedLimitEnabled(enabled);
     if (enabled) {
         Settings::SetSpeedMode(Settings::SpeedMode::Standard);
     }
 }
 
 jboolean Java_io_github_zortos293_lichii_NativeLibrary_isTurboMode(JNIEnv *env, jobject jobj) {
-    return Settings::values.current_speed_mode.GetValue() == Settings::SpeedMode::Turbo;
+    return !Settings::OnlineSpeedLocked() &&
+           Settings::values.current_speed_mode.GetValue() == Settings::SpeedMode::Turbo;
 }
 
 jboolean Java_io_github_zortos293_lichii_NativeLibrary_isSlowMode(JNIEnv *env, jobject jobj) {
-    return Settings::values.current_speed_mode.GetValue() == Settings::SpeedMode::Slow;
+    return !Settings::OnlineSpeedLocked() &&
+           Settings::values.current_speed_mode.GetValue() == Settings::SpeedMode::Slow;
 }
 
 void Java_io_github_zortos293_lichii_NativeLibrary_run(JNIEnv* env, jobject jobj, jstring j_path,
@@ -1497,8 +1511,8 @@ jstring Java_io_github_zortos293_lichii_NativeLibrary_firmwareVersion(JNIEnv* en
         return Common::Android::ToJString(env, "N/A");
     }
 
-    const std::string display_version(firmware_data.display_version.data());
-    const std::string display_title(firmware_data.display_title.data());
+    const std::string display_version = firmware_data.DisplayVersion();
+    const std::string display_title = firmware_data.DisplayTitle();
 
     LOG_INFO(Frontend, "Installed firmware: {}", display_title);
 
@@ -2209,6 +2223,10 @@ static std::vector<uint8_t> DecompressYaz0(const FileSys::VirtualFile& file) {
     file->ReadObject(&decoded_length, 4);
     decoded_length = Common::swap32(decoded_length);
 
+    if (file->GetSize() < 16) {
+        return std::vector<uint8_t>();
+    }
+
     std::size_t input_size = file->GetSize() - 16;
     std::vector<uint8_t> input(input_size);
     file->ReadBytes(input.data(), input_size, 16);
@@ -2238,6 +2256,9 @@ static std::vector<uint8_t> DecompressYaz0(const FileSys::VirtualFile& file) {
             uint8_t byte2 = input[input_offset++];
 
             uint32_t dist = ((byte1 & 0xF) << 8) | byte2;
+            if (dist + 1 > output_offset) {
+                return std::vector<uint8_t>();
+            }
             uint32_t position = output_offset - (dist + 1);
 
             uint32_t length = byte1 >> 4;

@@ -27,6 +27,11 @@ public:
         return size;
     }
 
+    // Every byte is made up: none comes from stored data.
+    std::size_t GetHeldSizeInRange(std::size_t, std::size_t) const override {
+        return 0;
+    }
+
     bool Resize(std::size_t new_size) override {
         size = new_size;
         return true;
@@ -45,6 +50,10 @@ public:
     }
 
     std::size_t Read(u8* data, std::size_t length, std::size_t offset) const override {
+        // size - offset would wrap for an offset past the end.
+        if (offset >= size) {
+            return 0;
+        }
         const auto read = (std::min)(length, size - offset);
         std::fill(data, data + read, value);
         return read;
@@ -63,6 +72,9 @@ public:
     }
 
     std::vector<u8> ReadBytes(std::size_t length, std::size_t offset) const override {
+        if (offset >= size) {
+            return {};
+        }
         const auto read = (std::min)(length, size - offset);
         return std::vector<u8>(read, value);
     }

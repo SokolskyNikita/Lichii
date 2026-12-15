@@ -115,7 +115,7 @@
     </widget>
     <widget class="QMenu" name="menuGame_Icon_Size">
      <property name="title">
-      <string>Game &amp;Icon Size</string>
+      <string>&amp;Artwork Size</string>
      </property>
     </widget>
     <action name="action_Reset_Window_Size_720">
@@ -221,6 +221,9 @@
     <addaction name="menuInstall_Firmware"/>
     <addaction name="action_Verify_installed_contents"/>
     <addaction name="action_Data_Manager"/>
+    <addaction name="action_Export_Settings"/>
+    <addaction name="action_Import_Settings"/>
+    <addaction name="action_Undo_Settings_Import"/>
     <addaction name="action_Mod_Store"/>
     <addaction name="separator"/>
     <addaction name="menu_cabinet_applet"/>
@@ -287,6 +290,9 @@
    <property name="text">
     <string>E&amp;xit</string>
    </property>
+   <property name="menuRole">
+    <enum>QAction::MenuRole::QuitRole</enum>
+   </property>
   </action>
   <action name="action_Pause">
    <property name="enabled">
@@ -322,6 +328,9 @@
   <action name="action_About">
    <property name="text">
     <string>&amp;About Lichii</string>
+   </property>
+   <property name="menuRole">
+    <enum>QAction::MenuRole::AboutRole</enum>
    </property>
   </action>
   <action name="action_Single_Window_Mode">
@@ -608,6 +617,21 @@
   <action name="action_Data_Manager">
    <property name="text">
     <string>&amp;Data Manager</string>
+   </property>
+  </action>
+  <action name="action_Export_Settings">
+   <property name="text">
+    <string>&amp;Export Settings...</string>
+   </property>
+  </action>
+  <action name="action_Import_Settings">
+   <property name="text">
+    <string>&amp;Import Settings...</string>
+   </property>
+  </action>
+  <action name="action_Undo_Settings_Import">
+   <property name="text">
+    <string>&amp;Undo Settings Import</string>
    </property>
   </action>
   <action name="action_Mod_Store">

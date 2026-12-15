@@ -15,6 +15,11 @@ TEST_CASE("Spatial cutscene replacement decodes sRGB into float without temporal
                                   PixelFormat::R16G16B16A16_FLOAT, false));
     REQUIRE_FALSE(DC::ValidColorFormats(PixelFormat::A8B8G8R8_SRGB,
                                         PixelFormat::R16G16B16A16_FLOAT, true));
+    // Star Fox's HDR mode feeds its spatial stand-in float colour.
+    REQUIRE(DC::ValidColorFormats(PixelFormat::B10G11R11_FLOAT,
+                                  PixelFormat::R16G16B16A16_FLOAT, false));
+    REQUIRE_FALSE(DC::ValidColorFormats(PixelFormat::B10G11R11_FLOAT,
+                                        PixelFormat::R16G16B16A16_FLOAT, true));
     for (const bool history : {false, true}) {
         REQUIRE(DC::ValidColorFormats(PixelFormat::B10G11R11_FLOAT,
                                       PixelFormat::B10G11R11_FLOAT, history));
@@ -55,6 +60,34 @@ TEST_CASE("DLSS recording restores inputs before each evaluation failure returns
             REQUIRE(partial_output);
         }
     }
+}
+
+TEST_CASE("Scarlet keeps native color when delayed DLSS recording fails", "[dlss_contract][scarlet_upscale]") {
+    using Result = VideoCommon::DlssEvaluationResult;
+    for (const auto failure : {Result::Succeeded, Result::OptionsFailed, Result::TokenFailed,
+                               Result::ConstantsFailed, Result::EvaluateFailed}) {
+        bool failed = false;
+        int native_color = 42;
+        int output = 0;
+        const bool committed = VideoCommon::CommitDlssOutput(
+            true,
+            [&] {
+                const auto result = VideoCommon::RecordDlssEvaluation(
+                    [&] { return failure != Result::OptionsFailed; },
+                    [&] { return failure != Result::TokenFailed; }, [] {},
+                    [&] { return failure != Result::ConstantsFailed; },
+                    [&] { return failure != Result::EvaluateFailed; }, [] {});
+                failed = result != Result::Succeeded;
+                output = failed ? 0 : 99;
+            },
+            [&] { return failed; }, [&] { native_color = output; });
+        CHECK(committed == (failure == Result::Succeeded));
+        CHECK(native_color == (failure == Result::Succeeded ? 99 : 42));
+    }
+    bool drew = false;
+    CHECK(VideoCommon::CommitDlssOutput(false, [] { FAIL("unexpected wait"); },
+                                        [] { return true; }, [&] { drew = true; }));
+    CHECK(drew);
 }
 
 TEST_CASE("Fast Fusion contract tracing selects exact captured shaders", "[dlss_contract]") {

@@ -31,6 +31,62 @@ using VideoCore::Surface::SurfaceType;
 constexpr u32 RescaleHeightThreshold = 288;
 constexpr u32 DownscaleHeightThreshold = 512;
 
+namespace {
+
+bool IsBC7(PixelFormat format) {
+    return format == PixelFormat::BC7_UNORM || format == PixelFormat::BC7_SRGB;
+}
+
+bool IsBlockCompressed(PixelFormat format) {
+    if (VideoCore::Surface::IsPixelFormatASTC(format)) {
+        return true;
+    }
+    switch (format) {
+    case PixelFormat::BC1_RGBA_UNORM:
+    case PixelFormat::BC2_UNORM:
+    case PixelFormat::BC3_UNORM:
+    case PixelFormat::BC4_UNORM:
+    case PixelFormat::BC4_SNORM:
+    case PixelFormat::BC5_UNORM:
+    case PixelFormat::BC5_SNORM:
+    case PixelFormat::BC6H_UFLOAT:
+    case PixelFormat::BC6H_SFLOAT:
+    case PixelFormat::BC7_UNORM:
+    case PixelFormat::BC7_SRGB:
+    // sRGB conversion picks another pixel format with the same stored blocks: both views of one
+    // allocation have to select the same order.
+    case PixelFormat::BC1_RGBA_SRGB:
+    case PixelFormat::BC2_SRGB:
+    case PixelFormat::BC3_SRGB:
+        return true;
+    default:
+        return false;
+    }
+}
+
+} // namespace
+
+bool IsMaxwellGobUpload(const ImageInfo& info, const TICEntry& config, bool any_format) {
+    if (config.load_store_hint == 0 || !config.IsBlockLinear() || IsBC7(info.format) ||
+        info.num_samples != 1) {
+        return false;
+    }
+    if (any_format) {
+        return true;
+    }
+    if (config.BaseLayer() != 0) {
+        return false;
+    }
+    if (info.type == ImageType::e3D) {
+        // The colour grading LUTs, and XC3's 128^3 R8 cloud density volume. Other shapes have
+        // no evidence of their order (and 3D DMA fills are never accelerated): they stay native.
+        return info.resources.levels == 1 &&
+               ((info.format == PixelFormat::A8B8G8R8_UNORM && info.size == Extent3D{16, 16, 16}) ||
+                (info.format == PixelFormat::R8_UNORM && info.size == Extent3D{128, 128, 128}));
+    }
+    return IsBlockCompressed(info.format) || info.format == PixelFormat::R8_UNORM;
+}
+
 ImageInfo::ImageInfo(const TICEntry& config) noexcept {
     forced_flushed = config.IsPitchLinear() && !Settings::ReactiveFlushing();
     dma_downloaded = forced_flushed;
@@ -46,9 +102,10 @@ ImageInfo::ImageInfo(const TICEntry& config) noexcept {
             .height = config.block_height,
             .depth = config.block_depth,
         };
-        maxwell_gob_layout = config.load_store_hint != 0 &&
-                             config.texture_type != TextureType::Texture3D &&
-                             (format == PixelFormat::BC7_UNORM || format == PixelFormat::BC7_SRGB);
+        maxwell_gob_layout =
+            config.load_store_hint != 0 &&
+            (config.texture_type == TextureType::TextureCubeArray ||
+             (config.texture_type != TextureType::Texture3D && IsBC7(format)));
     }
     rescaleable = false;
     is_sparse = config.is_sparse != 0;

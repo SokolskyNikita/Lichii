@@ -7,9 +7,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
+#include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -18,14 +23,23 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <fmt/format.h>
 
+#include "common/hex_util.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/crypto/key_manager.h"
+#include "core/crypto/xts_encryption_layer.h"
 #include "core/file_sys/card_image.h"
+#include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
+#include "core/file_sys/decrypted_nca.h"
 #include "core/file_sys/errors.h"
+#include "core/file_sys/fssystem/fssystem_aes_ctr_counter_extended_storage.h"
+#include "core/file_sys/fssystem/fssystem_aes_ctr_storage.h"
+#include "core/file_sys/fssystem/fssystem_aes_xts_storage.h"
+#include "core/file_sys/fssystem/fssystem_alignment_matching_storage.h"
 #include "core/file_sys/fssystem/fssystem_bucket_tree.h"
 #include "core/file_sys/fssystem/fssystem_compression_configuration.h"
 #include "core/file_sys/fssystem/fssystem_crypto_configuration.h"
@@ -33,16 +47,24 @@
 #include "core/file_sys/fssystem/fssystem_integrity_verification_storage.h"
 #include "core/file_sys/fssystem/fssystem_nca_file_system_driver.h"
 #include "core/file_sys/fssystem/fssystem_nca_header.h"
+#include "core/file_sys/fssystem/fssystem_switch_storage.h"
 #include "core/file_sys/ips_layer.h"
 #include "core/file_sys/partition_filesystem.h"
 #include "core/file_sys/program_metadata.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/romfs.h"
 #include "core/file_sys/submission_package.h"
+#include "core/file_sys/vfs/vfs_concat.h"
+#include "core/file_sys/vfs/vfs_offset.h"
+#include "core/file_sys/vfs/vfs_real.h"
+#include "core/file_sys/vfs/vfs_static.h"
 #include "core/file_sys/vfs/vfs_vector.h"
+#include "core/file_sys/xts_archive.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/loader/loader.h"
 #include "core/loader/nsp.h"
+#include "core/loader/xci.h"
+#include "frontend_common/content_manager.h"
 #include "tests/common/test_log.h"
 
 namespace {
@@ -134,6 +156,180 @@ TEST_CASE("PFS0 rejects a table larger than the file without allocating it",
     Put(bytes, 8, u32{0xFFFFFFFF});
     PartitionFilesystem pfs{MakeFile(std::move(bytes))};
     REQUIRE(pfs.GetStatus() == Loader::ResultStatus::ErrorIncorrectPFSFileSize);
+}
+
+TEST_CASE("PFS0 reports an entry past the end of its file at its declared size",
+          "[core][file_sys]") {
+    auto bytes =
+        MakePfs0WithFiles({{"a", std::vector<u8>(0x100, 1)}, {"b", std::vector<u8>(0x100, 2)}});
+    bytes.pop_back();
+    const PartitionFilesystem truncated{MakeFile(std::move(bytes))};
+    REQUIRE(truncated.GetStatus() == Loader::ResultStatus::Success);
+    REQUIRE(truncated.GetFile("a")->GetSize() == 0x100);
+    REQUIRE(truncated.GetFile("b")->GetSize() == 0x100);
+    REQUIRE(truncated.GetFileSizes().at("b") == 0x100);
+    REQUIRE(truncated.GetFile("a")->GetHeldSize() == 0x100);
+    REQUIRE(truncated.GetFile("b")->GetHeldSize() == 0xFF);
+}
+
+TEST_CASE("A range of a file holds only what its base holds from its offset", "[core][file_sys]") {
+    const auto base = MakeFile(std::vector<u8>(0x1000));
+    REQUIRE(OffsetVfsFile{base, 0x800, 0x400}.GetHeldSize() == 0x800);
+    REQUIRE(OffsetVfsFile{base, 0x2000, 0x400}.GetHeldSize() == 0xC00);
+    REQUIRE(OffsetVfsFile{base, 0x2000, 0x1000}.GetHeldSize() == 0);
+    REQUIRE(OffsetVfsFile{base, 0x2000, 0x3000}.GetHeldSize() == 0);
+    // Through a range of a range, as an NCA in a partition of an XCI is.
+    const auto outer = std::make_shared<OffsetVfsFile>(base, size_t{1} << 40, 0x100);
+    REQUIRE(outer->GetSize() == size_t{1} << 40);
+    REQUIRE(OffsetVfsFile{outer, size_t{1} << 39, 0x200}.GetHeldSize() == 0xD00);
+}
+
+TEST_CASE("A range of a concatenation holds the stored bytes it covers, wherever they lie",
+          "[core][file_sys]") {
+    // Stored bytes need not be a file's first bytes: a concatenation can begin with filler, or
+    // have filler between its parts.
+    const auto stored = [] { return MakeFile(std::vector<u8>(4, 1)); };
+    const auto filler = [] { return std::make_shared<StaticVfsFile>(u8{0}, 4); };
+    const auto mixed = ConcatenatedVfsFile::MakeConcatenatedFile(
+        "mixed", std::vector<VirtualFile>{stored(), filler(), stored()});
+    REQUIRE(mixed->GetHeldSize() == 8);
+    // OffsetVfsFile{file, size, offset}: the first stored part, the filler, the last stored part.
+    REQUIRE(OffsetVfsFile{mixed, 4, 0}.GetHeldSize() == 4);
+    REQUIRE(OffsetVfsFile{mixed, 4, 4}.GetHeldSize() == 0);
+    REQUIRE(OffsetVfsFile{mixed, 4, 8}.GetHeldSize() == 4);
+    // Ranges across parts: bytes 2..7 hold the 2 stored ones, bytes 6..11 the 4 stored ones.
+    REQUIRE(OffsetVfsFile{mixed, 6, 2}.GetHeldSize() == 2);
+    REQUIRE(OffsetVfsFile{mixed, 6, 6}.GetHeldSize() == 4);
+    // A range that claims more than the concatenation has holds what there is from its offset.
+    REQUIRE(OffsetVfsFile{mixed, size_t{1} << 40, 6}.GetHeldSize() == 4);
+    REQUIRE(OffsetVfsFile{mixed, size_t{1} << 40, 2}.GetHeldSize() == 6);
+    REQUIRE(mixed->GetHeldSizeInRange(12, 4) == 0);
+
+    const auto led = ConcatenatedVfsFile::MakeConcatenatedFile(
+        "led", std::vector<VirtualFile>{std::make_shared<StaticVfsFile>(u8{0}, 0x20000),
+                                        MakeFile(std::vector<u8>(0x10000, 1))});
+    REQUIRE(led->GetHeldSize() == 0x10000);
+    REQUIRE(OffsetVfsFile{led, 0x10000, 0x20000}.GetHeldSize() == 0x10000);
+    REQUIRE(OffsetVfsFile{led, 0x20000, 0}.GetHeldSize() == 0);
+}
+
+TEST_CASE("Held size passes through concatenations, encryption layers and storages, and made-up "
+          "bytes hold nothing",
+          "[core][file_sys]") {
+    const auto claimed =
+        std::make_shared<OffsetVfsFile>(MakeFile(std::vector<u8>(0x200)), size_t{1} << 41, 0);
+    const auto zeros = std::make_shared<StaticVfsFile>(u8{0}, 0x1000);
+    REQUIRE(zeros->GetHeldSize() == 0);
+
+    const auto concat = ConcatenatedVfsFile::MakeConcatenatedFile(
+        "concat", std::vector<VirtualFile>{MakeFile(std::vector<u8>(0x100)), zeros, claimed});
+    REQUIRE(concat->GetSize() == 0x100 + 0x1000 + (size_t{1} << 41));
+    REQUIRE(concat->GetHeldSize() == 0x100 + 0x200);
+    // What parts hold is never more than the concatenation's size, whatever the parts claim.
+    REQUIRE(concat->GetHeldSize() <= concat->GetSize());
+
+    REQUIRE(Core::Crypto::XTSEncryptionLayer{claimed, {}}.GetHeldSize() == 0x200);
+
+    static constexpr std::array<u8, AesCtrStorage::KeySize> key{4};
+    std::array<u8, AesCtrStorage::IvSize> iv{};
+    const auto ctr = std::make_shared<AlignmentMatchingStorage<NcaHeader::CtrBlockSize, 1>>(
+        std::make_shared<AesCtrStorage>(claimed, key.data(), key.size(), iv.data(), iv.size()));
+    REQUIRE(ctr->GetSize() == size_t{1} << 41);
+    REQUIRE(ctr->GetHeldSize() == 0x200);
+}
+
+// The warnings logged while `run` runs that say a table or a NAX file was refused for being
+// larger than the bytes its file holds.
+template <typename Run>
+std::vector<std::string> RefusalWarnings(Run&& run) {
+    Tests::InitializeTestLog();
+    Common::Log::SetRingCapacity(256);
+    SCOPE_EXIT {
+        Common::Log::SetRingCapacity(0);
+    };
+    run();
+    std::vector<std::string> lines;
+    for (const auto& line : Common::Log::ReadRing(0)) {
+        if (line.text.find("Refused the ") != std::string::npos) {
+            lines.push_back(line.text);
+        }
+    }
+    return lines;
+}
+
+// Exactly one refusal warning, for `what`, giving the declared size and the bytes the file holds.
+void RequireOneRefusal(const std::vector<std::string>& lines, std::string_view what, u64 declared) {
+    REQUIRE(lines.size() == 1);
+    INFO(lines[0]);
+    CHECK(lines[0].find(fmt::format("Refused the {}", what)) != std::string::npos);
+    CHECK(lines[0].find(fmt::format("declares {} bytes", declared)) != std::string::npos);
+    const auto holds = lines[0].find("holds ");
+    REQUIRE(holds != std::string::npos);
+    CHECK(std::isdigit(static_cast<unsigned char>(lines[0][holds + 6])));
+}
+
+TEST_CASE("Text from a file is escaped and cut for a log line", "[core][file_sys]") {
+    CHECK(EscapeForLog("plain.nca") == "plain.nca");
+    // Control characters and the backslash, so an escape cannot be mistaken for the text.
+    CHECK(EscapeForLog("a\nb\rc\x7F\x01\\") == "a\\x0Ab\\x0Dc\\x7F\\x01\\x5C");
+    // Bytes of 0x80 and above, the UTF-8 of legitimate names, are left as they are.
+    CHECK(EscapeForLog("caf\xC3\xA9.nsp") == "caf\xC3\xA9.nsp");
+    // Whole up to the limit; past it, "..." and the end, at most the limit in all.
+    CHECK(EscapeForLog("abcdef", 6) == "abcdef");
+    CHECK(EscapeForLog("abcdefg", 6) == "...efg");
+    // An escape at the end is kept whole or not at all.
+    CHECK(EscapeForLog("abcdefg\n", 8) == "...g\\x0A");
+    CHECK(EscapeForLog("abcdefg\n", 7) == "...\\x0A");
+    // Never from inside a UTF-8 sequence ("\xC3\xA9" is one character).
+    CHECK(EscapeForLog("abc\xC3\xA9"
+                       "de",
+                       6) == "...de");
+    CHECK(EscapeForLog("abcd\xC3\xA9"
+                       "e",
+                       6) == "...\xC3\xA9"
+                             "e");
+    // A deep path keeps its file name.
+    const std::string path = std::string(300, 'd') + "/game.nsp";
+    const std::string cut = EscapeForLog(path);
+    CHECK(cut.size() == 256);
+    CHECK(cut.starts_with("..."));
+    CHECK(cut.ends_with("/game.nsp"));
+}
+
+TEST_CASE("A log line names a container's entry without a made-up path", "[core][file_sys]") {
+    const auto file = MakeFile(std::vector<u8>(0x10));
+    const OffsetVfsFile entry{file, 0x10, 0, "entry\n[Fake] line.nca"};
+    REQUIRE(entry.GetContainingDirectory() == nullptr);
+    CHECK(GetLogName(entry) == "entry\\x0A[Fake] line.nca");
+}
+
+TEST_CASE("NAX rejects a file size that does not fit in its file, however large",
+          "[core][file_sys]") {
+    std::vector<u8> bytes(0x4000 + 0x200);
+    Put(bytes, 0x20, Common::MakeMagic('N', 'A', 'X', '0'));
+    Put(bytes, 0x20 + 8 + 0x20, u64{0x400});
+    RequireOneRefusal(RefusalWarnings([&] {
+                          REQUIRE(NAX{MakeFile(bytes), {}}.GetStatus() ==
+                                  Loader::ResultStatus::ErrorIncorrectNAXFileSize);
+                      }),
+                      "NAX file", 0x400);
+    // A size whose sum with the header padding wraps around.
+    Put(bytes, 0x20 + 8 + 0x20, ~u64{0} - 0x3FFF);
+    RequireOneRefusal(RefusalWarnings([&] {
+                          REQUIRE(NAX{MakeFile(bytes), {}}.GetStatus() ==
+                                  Loader::ResultStatus::ErrorIncorrectNAXFileSize);
+                      }),
+                      "NAX file", ~u64{0} - 0x3FFF);
+    // A NAX reached as a range that claims more than its file holds is bounded by what it holds.
+    Put(bytes, 0x20 + 8 + 0x20, u64{0x400});
+    RequireOneRefusal(
+        RefusalWarnings([&] {
+            REQUIRE(
+                NAX{std::make_shared<OffsetVfsFile>(MakeFile(std::move(bytes)), size_t{1} << 41, 0),
+                    {}}
+                    .GetStatus() == Loader::ResultStatus::ErrorIncorrectNAXFileSize);
+        }),
+        "NAX file", 0x400);
 }
 
 TEST_CASE("PFS0 with more than 65535 entries reads every entry", "[core][file_sys]") {
@@ -277,6 +473,63 @@ TEST_CASE("RomFS rejects a tree deeper than a Horizon path allows", "[core][file
     REQUIRE(ExtractRomFS(MakeFile(MakeDeepRomFS(100000))) == nullptr);
 }
 
+// What an NCA read of a file: the largest single read asked of it and the sum of all of them.
+// A table buffered whole, even where allocating it succeeds, shows as one read of its size.
+struct ReadCounter {
+    size_t largest = 0;
+    u64 total = 0;
+};
+
+class CountingFile final : public VfsFile {
+public:
+    CountingFile(VirtualFile base_, ReadCounter& counter_)
+        : base{std::move(base_)}, counter{counter_} {}
+    std::string GetName() const override {
+        return base->GetName();
+    }
+    size_t GetSize() const override {
+        return base->GetSize();
+    }
+    size_t GetHeldSizeInRange(size_t offset, size_t length) const override {
+        return base->GetHeldSizeInRange(offset, length);
+    }
+    bool Resize(size_t) override {
+        return false;
+    }
+    VirtualDir GetContainingDirectory() const override {
+        return nullptr;
+    }
+    bool IsWritable() const override {
+        return false;
+    }
+    bool IsReadable() const override {
+        return true;
+    }
+    size_t Read(u8* data, size_t length, size_t offset) const override {
+        counter.largest = std::max(counter.largest, length);
+        counter.total += length;
+        return base->Read(data, length, offset);
+    }
+    size_t Write(const u8*, size_t, size_t) override {
+        return 0;
+    }
+    bool Rename(std::string_view) override {
+        return false;
+    }
+
+private:
+    VirtualFile base;
+    ReadCounter& counter;
+};
+
+// A table larger than the file holds is refused before any of it is read: what is read is the
+// headers and the small tables the file does hold.
+void RequireFewReads(const ReadCounter& reads) {
+    INFO("largest read " << reads.largest << ", total " << reads.total);
+    REQUIRE(reads.largest <= 0x10000);
+    REQUIRE(reads.total <= 0x40000);
+}
+
 // A plaintext NCA, which nx2 opens without a header key, with one RomFS section spanning
 // [0xC00, 0x4C00) whose FS header and contents the test fills in.
 struct PlaintextNca {
@@ -295,14 +548,18 @@ struct PlaintextNca {
         fs.encryption_type = NcaFsHeader::EncryptionType::None;
     }
 
-    Result Open() const {
+    std::vector<u8> Bytes() const {
         std::vector<u8> bytes(std::max<size_t>(0x4C00, 0xC00 + section.size()));
         std::memcpy(bytes.data(), &header, sizeof(header));
         std::memcpy(bytes.data() + sizeof(header), &fs, sizeof(fs));
         std::copy(section.begin(), section.end(), bytes.begin() + 0xC00);
+        return bytes;
+    }
 
+    // Opens the first section of the NCA that file holds.
+    static Result OpenFile(VirtualFile file) {
         auto reader = std::make_shared<NcaReader>();
-        R_TRY(reader->Initialize(MakeFile(std::move(bytes)), GetCryptoConfiguration(),
+        R_TRY(reader->Initialize(std::move(file), GetCryptoConfiguration(),
                                  GetNcaCompressionConfiguration()));
         NcaFileSystemDriver driver{reader};
         VirtualFile storage;
@@ -310,6 +567,43 @@ struct PlaintextNca {
         R_TRY(driver.OpenStorage(&storage, &header_reader, 0));
         R_UNLESS(storage != nullptr, ResultInvalidNcaFsHeader);
         R_SUCCEED();
+    }
+
+    // claimed_size, when larger than the bytes, is a size a container claims for the NCA: the
+    // file is opened as a range of that size over the bytes it really holds.
+    // reads, when given, counts what the NCA reads of the file.
+    Result Open(size_t claimed_size = 0, ReadCounter* reads = nullptr) const {
+        VirtualFile file = MakeFile(Bytes());
+        if (claimed_size > file->GetSize()) {
+            file = std::make_shared<OffsetVfsFile>(std::move(file), claimed_size, 0);
+        }
+        if (reads != nullptr) {
+            file = std::make_shared<CountingFile>(std::move(file), *reads);
+        }
+        return OpenFile(std::move(file));
+    }
+
+    // As Open, but returns the first section's storage, or nullptr if it does not open.
+    VirtualFile OpenSection(size_t claimed_size, ReadCounter* reads = nullptr) const {
+        VirtualFile file = MakeFile(Bytes());
+        if (claimed_size > file->GetSize()) {
+            file = std::make_shared<OffsetVfsFile>(std::move(file), claimed_size, 0);
+        }
+        if (reads != nullptr) {
+            file = std::make_shared<CountingFile>(std::move(file), *reads);
+        }
+        auto reader = std::make_shared<NcaReader>();
+        if (R_FAILED(reader->Initialize(std::move(file), GetCryptoConfiguration(),
+                                        GetNcaCompressionConfiguration()))) {
+            return nullptr;
+        }
+        NcaFileSystemDriver driver{reader};
+        VirtualFile storage;
+        NcaFsHeaderReader header_reader;
+        if (R_FAILED(driver.OpenStorage(&storage, &header_reader, 0))) {
+            return nullptr;
+        }
+        return storage;
     }
 };
 
@@ -473,6 +767,46 @@ TEST_CASE("Packed NSP update input uses the CNMT update type", "[core][file_sys]
     CHECK(packed->ReadAllBytes() == update);
 }
 
+TEST_CASE("A secondary update program keeps its package's CNMT version", "[boot-version]") {
+    constexpr u64 Update = GetUpdateTitleID(0x0400ABCD00010000ULL);
+    CNMTHeader header{};
+    header.title_id = Update;
+    header.title_version = 0x90000;
+    header.type = TitleType::Update;
+    header.table_offset = sizeof(OptionalHeader);
+    header.number_content_entries = 2;
+    ContentRecord first{};
+    first.type = ContentRecordType::Program;
+    first.nca_id.fill(0x11);
+    ContentRecord second = first;
+    second.id_offset = 1;
+    second.nca_id.fill(0x22);
+    const CNMT cnmt{header, {}, {first, second}, {}};
+    const auto section = MakePfs0WithFiles({{"main", {0}}});
+    const auto nsp =
+        MakeFile(MakePfs0WithFiles({
+            {"update.cnmt.nca", MakeDiscoveryNca(Update, NcaHeader::ContentType::Meta,
+                                               MakePfs0WithFiles({{"title.cnmt", cnmt.Serialize()}}))},
+            {"11111111111111111111111111111111.nca",
+             MakeDiscoveryNca(Update, NcaHeader::ContentType::Program, section)},
+            {"22222222222222222222222222222222.nca",
+             MakeDiscoveryNca(Update + 1, NcaHeader::ContentType::Program, section)},
+        }));
+    ManualContentProvider provider;
+    REQUIRE(provider.AddEntriesFromContainer(nsp));
+    const auto versions = provider.ListUpdateVersions(Update + 1);
+    REQUIRE(versions.size() == 1);
+    CHECK(versions.front().version == 0x90000);
+}
+
+TEST_CASE("Boot version tolerates an XCI with no secure partition", "[boot-version]") {
+    Core::System system{Service::Account::ProfileStorage::Scratch};
+    const auto file = std::make_shared<VectorVfsFile>(std::vector<u8>(0x200), "broken.xci");
+    Loader::AppLoader_XCI loader{file, system.GetFileSystemController(), system.GetContentProvider(),
+                                 0, 0};
+    CHECK(loader.ReadBootVersion(system).empty());
+}
+
 TEST_CASE("NSP discovery skips unreadable NCA metadata", "[core][file_sys][nca_discovery]") {
     if (Core::Crypto::KeyManager::Instance().HasKey(Core::Crypto::S256KeyType::Header)) {
         SKIP("A header key is installed");
@@ -616,6 +950,35 @@ TEST_CASE("NCA rejects a file shorter than its header", "[core][file_sys]") {
                                GetNcaCompressionConfiguration()) == ResultInvalidNcaHeader);
 }
 
+TEST_CASE("NCA rejects a file that holds less than its header, whatever size it claims",
+          "[core][file_sys]") {
+    // The first 0x300 bytes of a plaintext NCA3 header (its magic included) in a range that claims
+    // 64 KiB: the header read comes back short and the NCA is refused, instead of the raw bytes
+    // being taken for a decrypted header.
+    std::vector<u8> bytes = MakeSha256Nca().Bytes();
+    bytes.resize(0x300);
+    const VirtualFile file =
+        std::make_shared<OffsetVfsFile>(MakeFile(std::move(bytes)), size_t{0x10000}, 0);
+    auto reader = std::make_shared<NcaReader>();
+    REQUIRE(reader->Initialize(file, GetCryptoConfiguration(), GetNcaCompressionConfiguration()) ==
+            ResultInvalidNcaHeader);
+}
+
+TEST_CASE("NCA headers that are whole still open, plaintext NCA3 and decrypted",
+          "[core][file_sys]") {
+    for (const bool decrypted : {false, true}) {
+        INFO("decrypted " << decrypted);
+        auto nca = MakeSha256Nca();
+        if (decrypted) {
+            nca.header.magic = NcaHeader::MagicDecrypted;
+        }
+        auto reader = std::make_shared<NcaReader>();
+        REQUIRE(reader->Initialize(MakeFile(nca.Bytes()), GetCryptoConfiguration(),
+                                   GetNcaCompressionConfiguration()) == ResultSuccess);
+        CHECK(reader->GetMagic() == nca.header.magic);
+    }
+}
+
 TEST_CASE("NCA rejects a SHA-256 block smaller than a hash", "[core][file_sys]") {
     auto nca = MakeSha256Nca();
     nca.fs.hash_data.hierarchical_sha256_data.hash_block_size = 8;
@@ -643,6 +1006,283 @@ TEST_CASE("NCA rejects a SHA-256 hash region past the section before allocating 
     auto nca = MakeSha256Nca();
     nca.fs.hash_data.hierarchical_sha256_data.hash_layer_region[0].size = s64{1} << 60;
     REQUIRE(nca.Open() == ResultNcaBaseStorageOutOfRangeC);
+}
+
+// A SHA-256 section whose data layer claims 16 GiB, in an NCA its container claims to be 2 TiB:
+// the section reports the claimed size, and the file holds only the NCA's first bytes. `data` is
+// what the file holds at the start of the data layer.
+PlaintextNca MakeClaimedSha256Nca(const std::vector<u8>& data) {
+    auto nca = MakeSha256Nca();
+    nca.header.fs_info[0].end_sector = 0xFFFFFF06;
+    auto& sha = nca.fs.hash_data.hierarchical_sha256_data;
+    sha.hash_block_size = 0x100000;
+    sha.hash_layer_region[1].offset = 0x1000;
+    sha.hash_layer_region[1].size = s64{1} << 34;
+    nca.section.assign(0x1000, 0);
+    nca.section.insert(nca.section.end(), data.begin(), data.end());
+    return nca;
+}
+
+// What a parser reads of an NCA section whose size is a claim is the bytes the file delivers, a
+// step at a time, not what the parser's header declares.
+void RequireReadsAsDelivered(const ReadCounter& reads) {
+    INFO("largest read " << reads.largest << ", total " << reads.total);
+    REQUIRE(reads.largest <= 0x10000);
+    REQUIRE(reads.total <= 0x40000);
+}
+
+TEST_CASE("PFS0 in an NCA section that claims more than its file holds reads its header only as "
+          "far as the bytes arrive",
+          "[core][file_sys]") {
+    // A header for 0x10000000 entries: 6 GiB of entries, inside the 16 GiB the section claims.
+    std::vector<u8> header;
+    Put(header, 0, Common::MakeMagic('P', 'F', 'S', '0'));
+    Put(header, 4, u32{0x10000000});
+    Put(header, 8, u32{0x100});
+    Put(header, 12, u32{0});
+    ReadCounter reads;
+    const auto storage = MakeClaimedSha256Nca(header).OpenSection(size_t{1} << 41, &reads);
+    REQUIRE(storage != nullptr);
+    REQUIRE(storage->GetSize() == size_t{1} << 34);
+    reads = {};
+    std::vector<std::string> refusals;
+    {
+        Tests::InitializeTestLog();
+        Common::Log::SetRingCapacity(256);
+        SCOPE_EXIT {
+            Common::Log::SetRingCapacity(0);
+        };
+        const PartitionFilesystem fs{storage};
+        REQUIRE(fs.GetStatus() == Loader::ResultStatus::ErrorIncorrectPFSFileSize);
+        for (const auto& line : Common::Log::ReadRing(0)) {
+            if (line.text.find("Refused the PFS0 header") != std::string::npos) {
+                refusals.push_back(line.text);
+            }
+        }
+    }
+    REQUIRE(refusals.size() == 1);
+    INFO(refusals[0]);
+    // A section of an NCA has no name: the line says so by naming none.
+    CHECK(refusals[0].find("Refused the PFS0 header: it declares") != std::string::npos);
+    CHECK(refusals[0].find(fmt::format("declares {} bytes", 0x10 + 0x18ULL * 0x10000000 + 0x100)) !=
+          std::string::npos);
+    RequireReadsAsDelivered(reads);
+}
+
+TEST_CASE("RomFS in an NCA section that claims more than its file holds reads its tables only as "
+          "far as the bytes arrive",
+          "[core][file_sys]") {
+    // Each table in turn claims 8 GiB, inside the 16 GiB the section claims.
+    for (const size_t size_field : {size_t{0x20}, size_t{0x40}}) {
+        INFO((size_field == 0x20 ? "directory table" : "file table"));
+        auto bytes = MakeSmallRomFS().Build();
+        Put(bytes, size_field, u64{1} << 33);
+        ReadCounter reads;
+        const auto storage = MakeClaimedSha256Nca(bytes).OpenSection(size_t{1} << 41, &reads);
+        REQUIRE(storage != nullptr);
+        reads = {};
+        REQUIRE(ExtractRomFS(storage) == nullptr);
+        RequireReadsAsDelivered(reads);
+    }
+}
+
+TEST_CASE("PFS0 and RomFS in an NCA section that claims more than its file holds read what the "
+          "file holds",
+          "[core][file_sys]") {
+    const auto pfs = MakeClaimedSha256Nca(MakePfs0({"a", "bc"})).OpenSection(size_t{1} << 41);
+    REQUIRE(pfs != nullptr);
+    const PartitionFilesystem fs{pfs};
+    REQUIRE(fs.GetStatus() == Loader::ResultStatus::Success);
+    REQUIRE(fs.GetFiles().size() == 2);
+    const auto romfs = MakeClaimedSha256Nca(MakeSmallRomFS().Build()).OpenSection(size_t{1} << 41);
+    REQUIRE(romfs != nullptr);
+    REQUIRE(ExtractRomFS(romfs) != nullptr);
+}
+
+// A SHA-256 section whose data layer holds `data` in full, with the given encryption. A
+// plaintext NCA opens an AES-CTR section without keys: what it reads is the stored bytes
+// decrypted with the key it derives, which is all a comparison of two ways of reading needs.
+PlaintextNca MakeHeldSha256Nca(const std::vector<u8>& data,
+                               NcaFsHeader::EncryptionType encryption) {
+    auto nca = MakeSha256Nca();
+    nca.fs.encryption_type = encryption;
+    auto& sha = nca.fs.hash_data.hierarchical_sha256_data;
+    sha.hash_block_size = 0x100000;
+    sha.hash_layer_region[1].offset = 0x1000;
+    sha.hash_layer_region[1].size = static_cast<s64>(data.size());
+    nca.section.assign(0x1000, 0);
+    nca.section.insert(nca.section.end(), data.begin(), data.end());
+    // The file covers the section's last sector, as a real NCA's does: sections are whole sectors.
+    nca.section.resize((nca.section.size() + 0x1FF) & ~size_t{0x1FF});
+    nca.header.fs_info[0].end_sector = static_cast<u32>(6 + nca.section.size() / 0x200);
+    return nca;
+}
+
+TEST_CASE("Reading in steps gives what one read gives through an NCA section's layers, at any "
+          "offset",
+          "[core][file_sys]") {
+    std::vector<u8> data(0x50000);
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<u8>(i * 7 + (i >> 9));
+    }
+    for (const auto encryption :
+         {NcaFsHeader::EncryptionType::None, NcaFsHeader::EncryptionType::AesCtr,
+          NcaFsHeader::EncryptionType::AesXts}) {
+        for (const size_t claimed : {size_t{0}, size_t{1} << 41}) {
+            INFO("encryption " << static_cast<int>(encryption) << ", claimed " << claimed);
+            const auto storage = MakeHeldSha256Nca(data, encryption).OpenSection(claimed);
+            REQUIRE(storage != nullptr);
+            // Three steps and part of a fourth, from offsets not aligned to an AES block.
+            for (const size_t offset : {size_t{0}, size_t{3}, size_t{0x1003}}) {
+                INFO("offset " << offset);
+                const size_t size = 0x48000 - offset;
+                const auto stepped = ReadDeliveredBytes(*storage, size, offset);
+                REQUIRE(stepped.size() == size);
+                REQUIRE(stepped == storage->ReadBytes(size, offset));
+            }
+        }
+    }
+}
+
+TEST_CASE("PFS0 with more than one step of metadata parses in an NCA section", "[core][file_sys]") {
+    // 3000 entries: 72000 bytes of entries, past the first 64 KiB step.
+    std::vector<std::string> names;
+    for (int i = 0; i < 3000; ++i) {
+        names.push_back(fmt::format("f{}", i));
+    }
+    const auto storage = MakeHeldSha256Nca(MakePfs0(names), NcaFsHeader::EncryptionType::None)
+                             .OpenSection(size_t{1} << 41);
+    REQUIRE(storage != nullptr);
+    const PartitionFilesystem fs{storage};
+    REQUIRE(fs.GetStatus() == Loader::ResultStatus::Success);
+    REQUIRE(fs.GetFiles().size() == names.size());
+}
+
+TEST_CASE("An AES-XTS NCA section that claims more than its file holds delivers nothing of a step "
+          "the file cannot complete",
+          "[core][file_sys]") {
+    // The section's data layer claims 16 GiB; the file holds a few KiB of it, less than the first
+    // 64 KiB step. That step reads nothing instead of making up the rest, and the read stops there.
+    auto nca = MakeClaimedSha256Nca(std::vector<u8>(0x100, 0xA5));
+    nca.fs.encryption_type = NcaFsHeader::EncryptionType::AesXts;
+    ReadCounter reads;
+    const auto storage = nca.OpenSection(size_t{1} << 41, &reads);
+    REQUIRE(storage != nullptr);
+    REQUIRE(storage->GetSize() == size_t{1} << 34);
+    reads = {};
+    const auto delivered = ReadDeliveredBytes(*storage, size_t{64} << 20);
+    REQUIRE(delivered.empty());
+    RequireReadsAsDelivered(reads);
+}
+
+TEST_CASE("A section whose data ends inside a sector reads to its end with every encryption",
+          "[core][file_sys]") {
+    // 0x4FFF3 bytes of data: the section's last sector holds 13 bytes of it and padding. Reads up
+    // to the data's end stay inside the sectors the file holds, so they complete.
+    constexpr size_t size = 0x4FFF3;
+    std::vector<u8> data(size);
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<u8>(i * 13 + (i >> 8));
+    }
+    for (const auto encryption :
+         {NcaFsHeader::EncryptionType::None, NcaFsHeader::EncryptionType::AesCtr,
+          NcaFsHeader::EncryptionType::AesXts}) {
+        for (const size_t claimed : {size_t{0}, size_t{1} << 41}) {
+            INFO("encryption " << static_cast<int>(encryption) << ", claimed " << claimed);
+            const auto storage = MakeHeldSha256Nca(data, encryption).OpenSection(claimed);
+            REQUIRE(storage != nullptr);
+            REQUIRE(storage->GetSize() == size);
+            const auto whole = storage->ReadBytes(size, 0);
+            REQUIRE(whole.size() == size);
+            const auto tail = storage->ReadBytes(13, size - 13);
+            REQUIRE(tail.size() == 13);
+            REQUIRE(std::equal(tail.begin(), tail.end(), whole.end() - 13));
+            REQUIRE(ReadDeliveredBytes(*storage, size) == whole);
+            if (encryption == NcaFsHeader::EncryptionType::None) {
+                REQUIRE(whole == data);
+            }
+        }
+    }
+}
+
+// A range of `held` bytes of `fill` that claims to be 1 GiB.
+VirtualFile MakeClaimedFill(size_t held, u8 fill) {
+    return std::make_shared<OffsetVfsFile>(MakeFile(std::vector<u8>(held, fill)), size_t{1} << 30,
+                                           0);
+}
+
+TEST_CASE("A region switch storage stops where the storage it reads from stops",
+          "[core][file_sys]") {
+    // Inside [0x800, 0x1800) reads the first storage, outside it the second; each holds 0x1000.
+    const RegionSwitchStorage storage{
+        MakeClaimedFill(0x1000, 'i'), MakeClaimedFill(0x1000, 'o'), {0x800, 0x1000}};
+    std::vector<u8> buffer(0x3000, 0xEE);
+    // Outside up to 0x800, then inside, whose storage ends at 0x1000.
+    REQUIRE(storage.Read(buffer.data(), buffer.size(), 0) == 0x1000);
+    // Nothing past what was read is written.
+    REQUIRE(std::all_of(buffer.begin() + 0x1000, buffer.end(), [](u8 b) { return b == 0xEE; }));
+    REQUIRE(std::all_of(buffer.begin(), buffer.begin() + 0x800, [](u8 b) { return b == 'o'; }));
+    REQUIRE(std::all_of(buffer.begin() + 0x800, buffer.begin() + 0x1000,
+                        [](u8 b) { return b == 'i'; }));
+    // Everything held reads as before.
+    std::vector<u8> held(0x1000, 0);
+    REQUIRE(storage.Read(held.data(), held.size(), 0) == held.size());
+    REQUIRE(held[0x7FF] == 'o');
+    REQUIRE(held[0x800] == 'i');
+}
+
+TEST_CASE("An AES-CTR-EX storage reads nothing of a read its data storage cannot complete",
+          "[core][file_sys]") {
+    // One entry, not encrypted, over [0, 0x100000); the data storage claims 1 GiB and holds 0x1000.
+    constexpr s64 end = 0x100000;
+    const BucketTree::NodeHeader node{0, 1, end};
+    std::vector<u8> node_storage(AesCtrCounterExtendedStorage::NodeSize);
+    Put(node_storage, 0, node);
+    Put(node_storage, sizeof(node), s64{0});
+    std::vector<u8> entry_storage(AesCtrCounterExtendedStorage::NodeSize);
+    Put(entry_storage, 0, node);
+    AesCtrCounterExtendedStorage::Entry entry{};
+    entry.encryption_value = AesCtrCounterExtendedStorage::Entry::Encryption::NotEncrypted;
+    Put(entry_storage, sizeof(node), entry);
+    std::unique_ptr<AesCtrCounterExtendedStorage::IDecryptor> decryptor;
+    REQUIRE(AesCtrCounterExtendedStorage::CreateSoftwareDecryptor(&decryptor) == ResultSuccess);
+    const std::array<u8, AesCtrCounterExtendedStorage::KeySize> key{};
+    AesCtrCounterExtendedStorage storage;
+    REQUIRE(storage.Initialize(key.data(), key.size(), 0, 0, MakeClaimedFill(0x1000, 'd'),
+                               MakeFile(node_storage), MakeFile(entry_storage), 1,
+                               std::move(decryptor)) == ResultSuccess);
+    std::vector<u8> buffer(0x2000, 0xEE);
+    // Past what the data storage holds: nothing, and zeros rather than the raw bytes it read.
+    REQUIRE(storage.Read(buffer.data(), buffer.size(), 0) == 0);
+    CHECK(std::all_of(buffer.begin(), buffer.end(), [](u8 b) { return b == 0; }));
+    // Inside it: read as before.
+    REQUIRE(storage.Read(buffer.data(), 0x1000, 0) == 0x1000);
+    REQUIRE(std::all_of(buffer.begin(), buffer.begin() + 0x1000, [](u8 b) { return b == 'd'; }));
+}
+
+TEST_CASE("AES-XTS and AES-CTR storages leave zeros, not the raw bytes, of a read they can't "
+          "complete",
+          "[core][file_sys]") {
+    // Each reads a base that claims 1 GiB and holds 0x1000 bytes of 'r'.
+    const std::array<u8, 0x10> key{};
+    const std::array<u8, 0x10> iv{};
+    AesXtsStorage xts{MakeClaimedFill(0x1000, 'r'),
+                      key.data(),
+                      key.data(),
+                      key.size(),
+                      iv.data(),
+                      iv.size(),
+                      0x200};
+    AesCtrStorage ctr{MakeClaimedFill(0x1000, 'r'), key.data(), key.size(), iv.data(), iv.size()};
+    for (IStorage* const storage : std::initializer_list<IStorage*>{&xts, &ctr}) {
+        std::vector<u8> buffer(0x2000, 0xEE);
+        REQUIRE(storage->Read(buffer.data(), buffer.size(), 0) == 0);
+        CHECK(std::all_of(buffer.begin(), buffer.end(), [](u8 b) { return b == 0; }));
+        // A read the base completes is decrypted as before.
+        REQUIRE(storage->Read(buffer.data(), 0x1000, 0) == 0x1000);
+        CHECK_FALSE(
+            std::all_of(buffer.begin(), buffer.begin() + 0x1000, [](u8 b) { return b == 'r'; }));
+    }
 }
 
 PlaintextNca MakeIntegrityNca() {
@@ -698,7 +1338,9 @@ TEST_CASE("NCA rejects an indirect table larger than the file behind a sparse la
     std::memcpy(nca.fs.sparse_info.bucket.header.data(), &sparse_header, sizeof(sparse_header));
     nca.fs.patch_info.indirect_offset = 0;
     nca.fs.patch_info.indirect_size = s64{1} << 36;
-    REQUIRE(nca.Open() == ResultNcaBaseStorageOutOfRangeE);
+    RequireOneRefusal(
+        RefusalWarnings([&] { REQUIRE(nca.Open() == ResultNcaBaseStorageOutOfRangeE); }),
+        "indirect table", u64{1} << 36);
 }
 
 // A 0x10000-byte section: 0x8000 bytes of patch data, then an indirect table mapping the virtual
@@ -723,7 +1365,368 @@ PlaintextNca MakeIndirectNca(s64 end) {
 }
 
 TEST_CASE("NCA with a valid indirect table opens", "[core][file_sys]") {
-    REQUIRE(MakeIndirectNca(0x8000).Open() == ResultSuccess);
+    CHECK(
+        RefusalWarnings([] { REQUIRE(MakeIndirectNca(0x8000).Open() == ResultSuccess); }).empty());
+}
+
+TEST_CASE("NCA with a valid indirect table opens in a container that claims more than it holds",
+          "[core][file_sys]") {
+    CHECK(RefusalWarnings([] {
+              REQUIRE(MakeIndirectNca(0x8000).Open(size_t{1} << 41) == ResultSuccess);
+          }).empty());
+}
+
+TEST_CASE("NCA that follows filler in a concatenation opens its indirect table through a range, "
+          "and still rejects one it does not hold",
+          "[core][file_sys]") {
+    const auto behind_filler = [](const PlaintextNca& nca, size_t claimed_size,
+                                  ReadCounter& reads) {
+        auto bytes = nca.Bytes();
+        const size_t size = bytes.size();
+        const auto concat = ConcatenatedVfsFile::MakeConcatenatedFile(
+            "led", std::vector<VirtualFile>{std::make_shared<StaticVfsFile>(u8{0}, 0x20000),
+                                            MakeFile(std::move(bytes))});
+        return PlaintextNca::OpenFile(std::make_shared<CountingFile>(
+            std::make_shared<OffsetVfsFile>(concat, std::max(claimed_size, size), 0x20000), reads));
+    };
+    ReadCounter valid_reads;
+    REQUIRE(behind_filler(MakeIndirectNca(0x8000), 0, valid_reads) == ResultSuccess);
+
+    auto nca = MakeIndirectNca(0x8000);
+    nca.header.fs_info[0].end_sector = 0xFFFFFF06;
+    nca.fs.patch_info.indirect_size = s64{1} << 40;
+    ReadCounter reads;
+    const auto lines = RefusalWarnings([&] {
+        REQUIRE(behind_filler(nca, size_t{1} << 41, reads) == ResultNcaBaseStorageOutOfRangeE);
+    });
+    RequireOneRefusal(lines, "indirect table", u64{1} << 40);
+    // A range of a concatenation has no directory: the line names it, with no made-up "/".
+    CHECK(lines[0].find("table of led:") != std::string::npos);
+    RequireFewReads(reads);
+}
+
+TEST_CASE("NCA rejects an indirect table its container claims but does not hold, without "
+          "allocating it",
+          "[core][file_sys]") {
+    auto nca = MakeIndirectNca(0x8000);
+    nca.header.fs_info[0].end_sector = 0xFFFFFF06;
+    nca.fs.patch_info.indirect_size = s64{1} << 40;
+    ReadCounter reads;
+    RequireOneRefusal(RefusalWarnings([&] {
+                          REQUIRE(nca.Open(size_t{1} << 41, &reads) ==
+                                  ResultNcaBaseStorageOutOfRangeE);
+                      }),
+                      "indirect table", u64{1} << 40);
+    RequireFewReads(reads);
+}
+
+TEST_CASE("NCA rejects an indirect table its container claims but does not hold behind AES-XTS",
+          "[core][file_sys]") {
+    auto nca = MakeIndirectNca(0x8000);
+    nca.fs.encryption_type = NcaFsHeader::EncryptionType::AesXts;
+    nca.header.fs_info[0].end_sector = 0xFFFFFF06;
+    nca.fs.patch_info.indirect_size = s64{1} << 40;
+    ReadCounter reads;
+    RequireOneRefusal(RefusalWarnings([&] {
+                          REQUIRE(nca.Open(size_t{1} << 41, &reads) ==
+                                  ResultNcaBaseStorageOutOfRangeE);
+                      }),
+                      "indirect table", u64{1} << 40);
+    RequireFewReads(reads);
+}
+
+// MakeIndirectNca's section with an AES-CTR-EX table after its indirect table, mapping the data
+// before it as not encrypted. The section is not encrypted, so neither is the table.
+PlaintextNca MakeAesCtrExNca() {
+    auto nca = MakeIndirectNca(0x8000);
+    nca.header.fs_info[0].end_sector = 6 + 0x18000 / 0x200;
+    nca.section.resize(0x18000);
+    const BucketTree::NodeHeader node{0, 1, 0x10000};
+    Put(nca.section, 0x10000, node);
+    Put(nca.section, 0x10000 + sizeof(node), s64{0});
+    Put(nca.section, 0x14000, node);
+    AesCtrCounterExtendedStorage::Entry entry{};
+    entry.encryption_value = AesCtrCounterExtendedStorage::Entry::Encryption::NotEncrypted;
+    Put(nca.section, 0x14000 + sizeof(node), entry);
+    BucketTree::Header header;
+    header.Format(1);
+    nca.fs.patch_info.aes_ctr_ex_offset = 0x10000;
+    nca.fs.patch_info.aes_ctr_ex_size = 0x8000;
+    std::memcpy(nca.fs.patch_info.aes_ctr_ex_header.data(), &header, sizeof(header));
+    return nca;
+}
+
+TEST_CASE("NCA with a valid AES-CTR-EX table opens in a container that claims more than it holds",
+          "[core][file_sys]") {
+    const auto nca = MakeAesCtrExNca();
+    CHECK(RefusalWarnings([&] {
+              REQUIRE(nca.Open() == ResultSuccess);
+              REQUIRE(nca.Open(size_t{1} << 41) == ResultSuccess);
+          }).empty());
+}
+
+TEST_CASE("NCA in a patch layout that a container claims but the file does not hold is rejected "
+          "without allocating its tables",
+          "[core][file_sys]") {
+    // As in a patch NCA, the AES-CTR-EX table follows the indirect table, so a claim covering an
+    // indirect table the file does not hold puts the AES-CTR-EX table past the file's end too.
+    // That table is small enough to be read as before; it holds no valid node and the section is
+    // rejected before the indirect table is reached.
+    auto nca = MakeAesCtrExNca();
+    nca.header.fs_info[0].end_sector = 0xFFFFFF06;
+    nca.fs.patch_info.indirect_size = s64{1} << 40;
+    nca.fs.patch_info.aes_ctr_ex_offset = 0x8000 + (s64{1} << 40);
+    ReadCounter reads;
+    REQUIRE(nca.Open(size_t{1} << 41, &reads) == ResultInvalidBucketTreeNodeEntryCount);
+    RequireFewReads(reads);
+}
+
+TEST_CASE("NCA rejects an AES-CTR-EX table its container claims but does not hold, without "
+          "allocating it",
+          "[core][file_sys]") {
+    auto nca = MakeAesCtrExNca();
+    nca.header.fs_info[0].end_sector = 0xFFFFFF06;
+    nca.fs.patch_info.aes_ctr_ex_size = s64{1} << 40;
+    ReadCounter reads;
+    const auto lines = RefusalWarnings(
+        [&] { REQUIRE(nca.Open(size_t{1} << 41, &reads) == ResultNcaBaseStorageOutOfRangeB); });
+    RequireOneRefusal(lines, "AES-CTR-EX table", u64{1} << 40);
+    CHECK(lines[0].find("rounded up to the block size") != std::string::npos);
+    RequireFewReads(reads);
+}
+
+// A section behind a sparse layer whose one entry reads [0, 0x8000) as zeros. The sparse table
+// lies 0x8000 into the section, encrypted with the NCA's AES-CTR key as the driver decrypts it.
+PlaintextNca MakeSparseNca(s64 table_size = 0x8000, s64 virtual_size = 0x8000) {
+    auto nca = MakeSha256Nca();
+    nca.header.fs_info[0].end_sector = 6 + 0x10200 / 0x200;
+    nca.section.resize(0x10200);
+    const BucketTree::NodeHeader node{0, 1, virtual_size};
+    Put(nca.section, 0x8000, node);
+    Put(nca.section, 0x8000 + sizeof(node), s64{0});
+    Put(nca.section, 0xC000, node);
+    IndirectStorage::Entry entry{};
+    entry.storage_index = 1;
+    Put(nca.section, 0xC000 + sizeof(node), entry);
+    BucketTree::Header header;
+    header.Format(1);
+    auto& sparse = nca.fs.sparse_info;
+    sparse.generation = 1;
+    sparse.physical_offset = 0;
+    sparse.bucket.offset = 0xC00 + 0x8000;
+    sparse.bucket.size = table_size;
+    std::memcpy(sparse.bucket.header.data(), &header, sizeof(header));
+
+    auto reader = std::make_shared<NcaReader>();
+    REQUIRE(reader->Initialize(MakeFile(nca.Bytes()), GetCryptoConfiguration(),
+                               GetNcaCompressionConfiguration()) == ResultSuccess);
+    std::array<u8, AesCtrStorage::IvSize> iv{};
+    AesCtrStorage::MakeIv(iv.data(), iv.size(),
+                          sparse.MakeAesCtrUpperIv(nca.fs.aes_ctr_upper_iv).value,
+                          sparse.bucket.offset);
+    const AesCtrStorage ctr{
+        MakeFile(std::vector<u8>(nca.section.begin() + 0x8000, nca.section.end())),
+        reader->GetDecryptionKey(NcaHeader::DecryptionKey_AesCtr), AesCtrStorage::KeySize,
+        iv.data(), iv.size()};
+    REQUIRE(ctr.Read(nca.section.data() + 0x8000, 0x8000, 0) == 0x8000);
+    return nca;
+}
+
+TEST_CASE("NCA with a valid sparse table opens in a container that claims more than it holds",
+          "[core][file_sys]") {
+    const auto nca = MakeSparseNca();
+    CHECK(RefusalWarnings([&] {
+              REQUIRE(nca.Open() == ResultSuccess);
+              REQUIRE(nca.Open(size_t{1} << 41) == ResultSuccess);
+          }).empty());
+}
+
+TEST_CASE("NCA with a sparse table whose size ends inside a block opens", "[core][file_sys]") {
+    for (const s64 size : {s64{0x8001}, s64{0x8005}, s64{0x800F}, s64{0x8105}}) {
+        INFO("table size " << size);
+        REQUIRE(MakeSparseNca(size).Open() == ResultSuccess);
+    }
+}
+
+TEST_CASE("NCA rejects an indirect table over a sparse layer's zeros that the file does not "
+          "hold, also inside a PFS0 entry that claims more",
+          "[core][file_sys]") {
+    // A small sparse table whose one entry reads a huge virtual range as zeros: a layer that
+    // never reads short, so only a truthful body size bounds the indirect table over it.
+    auto nca = MakeSparseNca(0x8000, s64{1} << 41);
+    nca.fs.patch_info.indirect_offset = 0;
+    nca.fs.patch_info.indirect_size = s64{1} << 40;
+    RequireOneRefusal(
+        RefusalWarnings([&] { REQUIRE(nca.Open() == ResultNcaBaseStorageOutOfRangeE); }),
+        "indirect table", u64{1} << 40);
+
+    // Inside a PFS0 the NCA's size is its entry's, here one claiming far more than the NCA:
+    // the table is refused by what the file holds, before any of it is read.
+    const auto name = "00000000000000000000000000000000.nca";
+    auto bytes = MakePfs0WithFiles({{name, nca.Bytes()}});
+    Put(bytes, 0x10 + 8, u64{1} << 41);
+    const PartitionFilesystem pfs{MakeFile(std::move(bytes))};
+    REQUIRE(pfs.GetStatus() == Loader::ResultStatus::Success);
+    ReadCounter reads;
+    const auto lines = RefusalWarnings([&] {
+        REQUIRE(PlaintextNca::OpenFile(std::make_shared<CountingFile>(pfs.GetFile(name), reads)) ==
+                ResultNcaBaseStorageOutOfRangeE);
+    });
+    RequireOneRefusal(lines, "indirect table", u64{1} << 40);
+    // An entry of a PFS0 has no directory: the line names the entry, with no made-up "/".
+    CHECK(lines[0].find(fmt::format("table of {}:", name)) != std::string::npos);
+    RequireFewReads(reads);
+}
+
+TEST_CASE("NCA rejects a sparse table its container claims but does not hold, without "
+          "allocating it",
+          "[core][file_sys]") {
+    const auto nca = MakeSparseNca(s64{1} << 40);
+    ReadCounter reads;
+    RequireOneRefusal(RefusalWarnings([&] {
+                          REQUIRE(nca.Open(size_t{1} << 41, &reads) ==
+                                  ResultNcaBaseStorageOutOfRangeB);
+                      }),
+                      "sparse table", u64{1} << 40);
+    RequireFewReads(reads);
+}
+
+TEST_CASE("Decrypting an NCA refuses a sparse table larger than its file holds",
+          "[core][file_sys]") {
+    std::string error;
+    const auto valid = OpenDecryptedNca(MakeFile(MakeSparseNca(0x8000, 0x10200).Bytes()), error);
+    INFO(error);
+    REQUIRE(valid != nullptr);
+
+    const auto nca = MakeSparseNca(s64{1} << 40);
+    ReadCounter reads;
+    error.clear();
+    const auto claimed = std::make_shared<OffsetVfsFile>(MakeFile(nca.Bytes()), size_t{1} << 41, 0);
+    RequireOneRefusal(RefusalWarnings([&] {
+                          REQUIRE(OpenDecryptedNca(std::make_shared<CountingFile>(claimed, reads),
+                                                   error) == nullptr);
+                      }),
+                      "sparse table", u64{1} << 40);
+    UNSCOPED_INFO(error);
+    REQUIRE(error.find("sparse data is out of range") != std::string::npos);
+    RequireFewReads(reads);
+}
+
+TEST_CASE("Decrypting an NCA refuses an AES-CTR-EX table larger than its file holds",
+          "[core][file_sys]") {
+    auto nca = MakeAesCtrExNca();
+    nca.fs.encryption_type = NcaFsHeader::EncryptionType::AesCtrEx;
+    nca.header.fs_info[0].end_sector = 0xFFFFFF06;
+    nca.fs.patch_info.aes_ctr_ex_size = s64{1} << 40;
+    ReadCounter reads;
+    std::string error;
+    const auto claimed = std::make_shared<OffsetVfsFile>(MakeFile(nca.Bytes()), size_t{1} << 41, 0);
+    RequireOneRefusal(RefusalWarnings([&] {
+                          REQUIRE(OpenDecryptedNca(std::make_shared<CountingFile>(claimed, reads),
+                                                   error) == nullptr);
+                      }),
+                      "AES-CTR-EX table", u64{1} << 40);
+    UNSCOPED_INFO(error);
+    REQUIRE(error.find("AES-CTR-EX table out of range") != std::string::npos);
+    RequireFewReads(reads);
+}
+
+TEST_CASE("Decrypting an NCA refuses an AES-CTR-EX table in a sparse section larger than its file "
+          "holds",
+          "[core][file_sys]") {
+    // A sparse section's size is virtual and its zeros never read short, so only the NCA's file
+    // bounds an AES-CTR-EX table in it.
+    constexpr s64 SectionSize = s64{0xFFFFFF00} * 0x200;
+    auto nca = MakeSparseNca(0x8000, SectionSize);
+    nca.header.fs_info[0].end_sector = 0xFFFFFF06;
+    nca.fs.encryption_type = NcaFsHeader::EncryptionType::AesCtrEx;
+    BucketTree::Header header;
+    header.Format(1);
+    nca.fs.patch_info.aes_ctr_ex_offset = 0x10000;
+    nca.fs.patch_info.aes_ctr_ex_size = s64{1} << 40;
+    std::memcpy(nca.fs.patch_info.aes_ctr_ex_header.data(), &header, sizeof(header));
+    ReadCounter reads;
+    std::string error;
+    RequireOneRefusal(
+        RefusalWarnings([&] {
+            REQUIRE(OpenDecryptedNca(std::make_shared<CountingFile>(MakeFile(nca.Bytes()), reads),
+                                     error) == nullptr);
+        }),
+        "AES-CTR-EX table", u64{1} << 40);
+    UNSCOPED_INFO(error);
+    REQUIRE(error.find("AES-CTR-EX table out of range") != std::string::npos);
+    RequireFewReads(reads);
+}
+
+TEST_CASE("Decrypting an NCA refuses an AES-CTR-EX table of a negative size", "[core][file_sys]") {
+    auto nca = MakeAesCtrExNca();
+    nca.fs.encryption_type = NcaFsHeader::EncryptionType::AesCtrEx;
+    nca.fs.patch_info.aes_ctr_ex_size = -0x200;
+    std::string error;
+    CHECK(RefusalWarnings([&] {
+              REQUIRE(OpenDecryptedNca(MakeFile(nca.Bytes()), error) == nullptr);
+          }).empty());
+    UNSCOPED_INFO(error);
+    REQUIRE(error.find("invalid AES-CTR-EX table") != std::string::npos);
+}
+
+TEST_CASE("Decrypting an NCA refuses an AES-CTR-EX table whose aligned size wraps",
+          "[core][file_sys]") {
+    auto nca = MakeAesCtrExNca();
+    nca.fs.encryption_type = NcaFsHeader::EncryptionType::AesCtrEx;
+    nca.fs.patch_info.aes_ctr_ex_size = std::numeric_limits<s64>::max();
+    std::string error;
+    CHECK(RefusalWarnings([&] {
+              REQUIRE(OpenDecryptedNca(MakeFile(nca.Bytes()), error) == nullptr);
+          }).empty());
+    UNSCOPED_INFO(error);
+    REQUIRE(error.find("AES-CTR-EX table out of range") != std::string::npos);
+}
+
+TEST_CASE("Decrypting an NCA refuses a sparse section of an NCA claimed larger than s64",
+          "[core][file_sys]") {
+    const auto nca = MakeSparseNca();
+    const auto claimed = std::make_shared<OffsetVfsFile>(MakeFile(nca.Bytes()), size_t{1} << 63, 0);
+    std::string error;
+    CHECK(RefusalWarnings([&] { REQUIRE(OpenDecryptedNca(claimed, error) == nullptr); }).empty());
+    UNSCOPED_INFO(error);
+    REQUIRE(error.find("sparse data is out of range") != std::string::npos);
+}
+
+TEST_CASE("NCA decrypted from a range that claims too much refuses an indirect table it does not "
+          "hold",
+          "[core][file_sys]") {
+    // The decrypted NCA is a concatenation of the header and ranges of the claimed file: what it
+    // holds is what those ranges hold, so the driver opening it refuses the indirect table.
+    auto nca = MakeIndirectNca(0x8000);
+    nca.header.fs_info[0].end_sector = 0xFFFFFF06;
+    nca.fs.patch_info.indirect_size = s64{1} << 40;
+    ReadCounter reads;
+    const auto claimed = std::make_shared<OffsetVfsFile>(MakeFile(nca.Bytes()), size_t{1} << 41, 0);
+    std::string error;
+    const auto decrypted = OpenDecryptedNca(std::make_shared<CountingFile>(claimed, reads), error);
+    INFO(error);
+    REQUIRE(decrypted != nullptr);
+    REQUIRE(decrypted->GetSize() > (size_t{1} << 40));
+    RequireOneRefusal(RefusalWarnings([&] {
+                          REQUIRE(PlaintextNca::OpenFile(decrypted) ==
+                                  ResultNcaBaseStorageOutOfRangeE);
+                      }),
+                      "indirect table", u64{1} << 40);
+    RequireFewReads(reads);
+}
+
+TEST_CASE("NCA truncated by a few bytes inside a container opens its sections",
+          "[core][file_sys]") {
+    const auto nca = MakeIndirectNca(0x8000);
+    const auto name = "00000000000000000000000000000000.nca";
+    auto bytes = MakePfs0WithFiles({{name, nca.Bytes()}});
+    bytes.resize(bytes.size() - 0x10);
+    const PartitionFilesystem pfs{MakeFile(std::move(bytes))};
+    REQUIRE(pfs.GetStatus() == Loader::ResultStatus::Success);
+    const auto entry = pfs.GetFile(name);
+    REQUIRE(entry->GetSize() == nca.Bytes().size());
+    REQUIRE(PlaintextNca::OpenFile(entry) == ResultSuccess);
 }
 
 TEST_CASE("NCA rejects a hash region larger than the file behind an indirect layer",
@@ -884,9 +1887,9 @@ VirtualFile MakeText(std::string_view text) {
     return MakeFile(std::vector<u8>(text.begin(), text.end()));
 }
 
-// Applies an IPSwitch text patch to `size` zero bytes.
-std::vector<u8> ApplyIPSwitch(const IPSwitchCompiler& compiler, size_t size) {
-    return compiler.Apply(MakeFile(std::vector<u8>(size)))->ReadAllBytes();
+// Applies an IPSwitch text patch to `size` bytes of `fill`.
+std::vector<u8> ApplyIPSwitch(const IPSwitchCompiler& compiler, size_t size, u8 fill = 0) {
+    return compiler.Apply(MakeFile(std::vector<u8>(size, fill)))->ReadAllBytes();
 }
 
 TEST_CASE("IPSwitch applies a record after an offset shift", "[core][file_sys]") {
@@ -912,23 +1915,60 @@ TEST_CASE("IPSwitch offset shift without a value does not read the next lines",
     REQUIRE(out[0x20] == 0);
 }
 
+TEST_CASE("IPSwitch hex value of one digit is an empty record", "[core][file_sys]") {
+    // Found by fuzz_ips: "4" converts to no bytes, and parsing copied them with memcpy from an
+    // empty vector, a null pointer (undefined behaviour, reported by UBSan only). This pins what
+    // such a line does: an empty record at its offset, which writes nothing and replaces a record
+    // read before it at the same offset.
+    const IPSwitchCompiler compiler{
+        MakeText("@enabled\n00000004 AB\n00000004 4\n0000000a 4\n00000008 CD\n")};
+    // Over 0xFF, so a record that wrote zeros would show.
+    const auto out = ApplyIPSwitch(compiler, 0x10, 0xFF);
+    REQUIRE(out.size() == 0x10);
+    CHECK(out[4] == 0xFF);
+    CHECK(out[0xa] == 0xFF);
+    CHECK(out[8] == 0xCD);
+}
 
-// A 0x480-byte NPDM with its ACID at 0x100 and its ACI0 at `aci_offset`.
-VirtualFile MakeNpdm(u32 aci_offset) {
-    std::vector<u8> bytes(0x480);
+TEST_CASE("IPSwitch empty string replacement leaves the bytes alone", "[core][file_sys]") {
+    // Found by fuzz_ips: applying a record with no bytes called memcpy with its null data()
+    // (undefined behaviour, reported by UBSan only). The test documents what applying it does.
+    const IPSwitchCompiler compiler{MakeText("@enabled\n00000008 ''\n0000000C CD\n")};
+    const auto out = ApplyIPSwitch(compiler, 0x10, 0xFF);
+    REQUIRE(out.size() == 0x10);
+    CHECK(std::all_of(out.begin(), out.begin() + 0xC, [](u8 byte) { return byte == 0xFF; }));
+    CHECK(out[0xC] == 0xCD);
+    CHECK(std::all_of(out.begin() + 0xD, out.end(), [](u8 byte) { return byte == 0xFF; }));
+}
+
+TEST_CASE("IPSwitch empty record past the end of the file changes nothing", "[core][file_sys]") {
+    // Out of range records are only logged; an empty one there must not reach the copy either.
+    const IPSwitchCompiler compiler{MakeText("@enabled\n00000040 ''\n00000044 4\n00000000 CD\n")};
+    const auto out = ApplyIPSwitch(compiler, 0x10, 0xFF);
+    REQUIRE(out.size() == 0x10);
+    CHECK(out[0] == 0xCD);
+    CHECK(std::all_of(out.begin() + 1, out.end(), [](u8 byte) { return byte == 0xFF; }));
+}
+
+
+// A small NPDM with its ACID at 0x100 and its ACI0 at `aci_offset`.
+VirtualFile MakeNpdm(u32 aci_offset, u64 program_id = 0, bool switch2 = false) {
+    const u32 shift = switch2 ? 0x100 : 0;
+    std::vector<u8> bytes(0x480 + shift);
     std::memcpy(bytes.data(), "META", 4);
     Put(bytes, 0x70, aci_offset);
     Put(bytes, 0x74, u32{0x40});
     Put(bytes, 0x78, u32{0x100});
-    Put(bytes, 0x7C, u32{0x240});
-    std::memcpy(bytes.data() + 0x300, "ACID", 4);
-    Put(bytes, 0x320, u32{0x240}); // file access control, ACID-relative
-    Put(bytes, 0x324, u32{0x2C});
-    std::memcpy(bytes.data() + 0x400, "ACI0", 4);
-    Put(bytes, 0x420, u32{0x40}); // file access header, ACI0-relative
-    Put(bytes, 0x424, u32{0x1C});
-    Put(bytes, 0x430, u32{0x60}); // kernel capabilities, ACI0-relative
-    Put(bytes, 0x434, u32{8});
+    Put(bytes, 0x7C, u32{0x240} + shift);
+    std::memcpy(bytes.data() + 0x300 + shift, "ACID", 4);
+    Put(bytes, 0x320 + shift, u32{0x240} + shift); // file access control, ACID-relative
+    Put(bytes, 0x324 + shift, u32{0x2C});
+    std::memcpy(bytes.data() + 0x400 + shift, "ACI0", 4);
+    Put(bytes, 0x410 + shift, program_id);
+    Put(bytes, 0x420 + shift, u32{0x40}); // file access header, ACI0-relative
+    Put(bytes, 0x424 + shift, u32{0x1C});
+    Put(bytes, 0x430 + shift, u32{0x60}); // kernel capabilities, ACI0-relative
+    Put(bytes, 0x434 + shift, u32{8});
     return MakeFile(std::move(bytes));
 }
 
@@ -944,6 +1984,270 @@ TEST_CASE("NPDM rejects an ACI0 offset that does not point at an ACI0 block",
         ProgramMetadata npdm;
         CHECK(npdm.Load(MakeNpdm(offset)) == Loader::ResultStatus::ErrorBadACIHeader);
     }
+}
+
+TEST_CASE("Game list platform detection reuses the selected loader",
+          "[core][loader][game_list_platform]") {
+    constexpr u64 Base = 0x0100ABCD00010000ULL;
+    constexpr u64 Edition = 0x0100ABCD00020000ULL;
+    std::vector<std::pair<std::string, std::vector<u8>>> files;
+    for (const u64 id : {Base, Edition}) {
+        const bool switch2 = id == Edition;
+        CNMTHeader header{};
+        header.title_id = id;
+        header.type = TitleType::Application;
+        header.table_offset = sizeof(OptionalHeader);
+        header.number_content_entries = 1;
+        ContentRecord record{};
+        record.nca_id.fill(switch2 ? 0x22 : 0x11);
+        record.type = ContentRecordType::Program;
+        const CNMT cnmt{header, {}, {record}, {}};
+        files.emplace_back(std::to_string(id) + ".cnmt.nca",
+                           MakeDiscoveryNca(id, NcaHeader::ContentType::Meta,
+                                            MakePfs0WithFiles({{"title.cnmt", cnmt.Serialize()}})));
+        const auto npdm = MakeNpdm(switch2 ? 0x500 : 0x400, id, switch2);
+        files.emplace_back(
+            std::string(32, switch2 ? '2' : '1') + ".nca",
+            MakeDiscoveryNca(id, NcaHeader::ContentType::Program,
+                             MakePfs0WithFiles({{"main", {0}}, {"main.npdm", npdm->ReadAllBytes()}})));
+    }
+
+    const auto package = MakePfs0WithFiles(files);
+    auto card = MakeXci({"normal", "secure"});
+    constexpr size_t SecureEntry = 0x210 + 0x40;
+    Put(card, SecureEntry + 8, static_cast<u64>(package.size()));
+    card.resize(card.size() - 0xC);
+    card.insert(card.end(), package.begin(), package.end());
+    Put(card, 0x138, static_cast<u64>(card.size() - 0x200));
+
+    Core::System system{Service::Account::ProfileStorage::Scratch};
+    system.SetContentProvider(std::make_unique<ContentProviderUnion>());
+    const auto check_probe = [&system](VirtualFile file, u64 id) {
+        ReadCounter reads;
+        auto counted = std::make_shared<CountingFile>(std::move(file), reads);
+        auto loader = Loader::GetLoader(system, counted, id);
+        REQUIRE(loader != nullptr);
+        u64 resolved = 0;
+        REQUIRE(loader->ReadProgramId(resolved) == Loader::ResultStatus::Success);
+        REQUIRE(resolved == id);
+
+        reads = {};
+        const auto reference = Core::FindSwitch2Program(counted, id, 0);
+        const auto reference_bytes = reads.total;
+        const auto expected = id == Edition ? std::optional{id} : std::nullopt;
+        REQUIRE(reference == expected);
+        reads = {};
+        CHECK(loader->ReadSwitch2ProgramId(id) == expected);
+        CHECK(reads.total < reference_bytes);
+    };
+    for (size_t i = 0; i < 2; ++i) {
+        const u64 id = i == 0 ? Base : Edition;
+        CAPTURE(id);
+        check_probe(std::make_shared<VectorVfsFile>(package, "test.nsp"), id);
+        check_probe(std::make_shared<VectorVfsFile>(card, "test.xci"), id);
+        check_probe(std::make_shared<VectorVfsFile>(files[2 * i + 1].second, "test.nca"), id);
+    }
+}
+
+// One title for a NAND install: a metadata NCA (named meta_digit x32) whose CNMT lists one NCA
+// (named content_digit x32).
+std::vector<std::pair<std::string, std::vector<u8>>> MakeInstallTitle(u64 id, TitleType type,
+                                                                      u32 version, char meta_digit,
+                                                                      char content_digit) {
+    CNMTHeader header{};
+    header.title_id = id;
+    header.title_version = version;
+    header.type = type;
+    header.table_offset = sizeof(OptionalHeader);
+    header.number_content_entries = 1;
+    ContentRecord record{};
+    record.nca_id = Common::HexStringToArray<16>(std::string(32, content_digit));
+    record.type = type == TitleType::AOC ? ContentRecordType::Data : ContentRecordType::Program;
+    const CNMT cnmt{header, {}, {record}, {}};
+    const auto content_type =
+        type == TitleType::AOC ? NcaHeader::ContentType::Data : NcaHeader::ContentType::Program;
+    return {{std::string(32, meta_digit) + ".cnmt.nca",
+             MakeDiscoveryNca(id, NcaHeader::ContentType::Meta,
+                              MakePfs0WithFiles({{"title.cnmt", cnmt.Serialize()}}))},
+            {std::string(32, content_digit) + ".nca",
+             MakeDiscoveryNca(id, content_type, MakePfs0WithFiles({{"main", {0}}}))}};
+}
+
+// A card image whose secure partition is the given PFS0.
+std::vector<u8> MakeCardWithSecure(const std::vector<u8>& package) {
+    auto card = MakeXci({"normal", "secure"});
+    constexpr size_t SecureEntry = 0x210 + 0x40;
+    Put(card, SecureEntry + 8, static_cast<u64>(package.size()));
+    card.resize(card.size() - 0xC);
+    card.insert(card.end(), package.begin(), package.end());
+    Put(card, 0x138, static_cast<u64>(card.size() - 0x200));
+    return card;
+}
+
+// A registered cache over a new directory, removed with it.
+struct InstallCache {
+    std::filesystem::path path =
+        std::filesystem::temp_directory_path() /
+        fmt::format("lichii-nand-install-{}",
+                    std::chrono::steady_clock::now().time_since_epoch().count());
+    RealVfsFilesystem vfs;
+    RegisteredCache cache{vfs.CreateDirectory(path.string(), OpenMode::ReadWrite)};
+    ~InstallCache() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+TEST_CASE("NAND install takes the update and DLC a container carries, not its base game",
+          "[core][file_sys][nand_install]") {
+    constexpr u64 Base = 0x0100ABCD00010000ULL;
+    constexpr u64 Update = Base | 0x800;
+    constexpr u64 Dlc = Base + 0x1001;
+    std::vector<std::pair<std::string, std::vector<u8>>> files;
+    for (auto&& title : {MakeInstallTitle(Base, TitleType::Application, 0, 'a', '1'),
+                         MakeInstallTitle(Update, TitleType::Update, 0x10000, 'b', '2'),
+                         MakeInstallTitle(Dlc, TitleType::AOC, 0, 'c', '3')}) {
+        files.insert(files.end(), title.begin(), title.end());
+    }
+    const auto package = MakePfs0WithFiles(files);
+    const auto card = MakeCardWithSecure(package);
+
+    std::string name;
+    std::vector<u8> bytes;
+    SECTION("NSP") {
+        name = "game.nsp";
+        bytes = package;
+    }
+    SECTION("XCI") {
+        name = "game.xci";
+        bytes = card;
+    }
+    SECTION("XCI-shaped XCZ") {
+        name = "game.xcz";
+        bytes = card;
+    }
+    SECTION("PFS0-shaped XCZ") {
+        name = "game.xcz";
+        bytes = package;
+    }
+    CAPTURE(name);
+
+    InstallCache nand;
+    const auto file = std::make_shared<VectorVfsFile>(std::move(bytes), name);
+    REQUIRE(ContentManager::InstallContainer(nand.cache, file, &VfsRawCopy) ==
+            ContentManager::InstallResult::Success);
+    CHECK(nand.cache.HasEntry(Update, ContentRecordType::Meta));
+    CHECK(nand.cache.HasEntry(Update, ContentRecordType::Program));
+    CHECK(nand.cache.HasEntry(Dlc, ContentRecordType::Meta));
+    CHECK(nand.cache.HasEntry(Dlc, ContentRecordType::Data));
+    CHECK_FALSE(nand.cache.HasEntry(Base, ContentRecordType::Meta));
+}
+
+TEST_CASE("NAND install reports a container whose later title fails after others installed",
+          "[core][file_sys][nand_install]") {
+    constexpr u64 Base = 0x0100ABCD00010000ULL;
+    constexpr u64 Update = Base | 0x800;
+    constexpr u64 Dlc = Base + 0x1001;
+    auto files = MakeInstallTitle(Update, TitleType::Update, 0x10000, 'b', '2');
+    // The DLC's CNMT lists a data NCA the container doesn't hold.
+    files.push_back(MakeInstallTitle(Dlc, TitleType::AOC, 0, 'c', '3').front());
+
+    InstallCache nand;
+    const auto file = std::make_shared<VectorVfsFile>(MakePfs0WithFiles(files), "game.nsp");
+    CHECK(ContentManager::InstallContainer(nand.cache, file, &VfsRawCopy) ==
+          ContentManager::InstallResult::PartialFailure);
+    CHECK(nand.cache.HasEntry(Update, ContentRecordType::Program));
+}
+
+TEST_CASE("NAND install of a card image with only its base game reports the base install",
+          "[core][file_sys][nand_install]") {
+    constexpr u64 Base = 0x0100ABCD00010000ULL;
+    InstallCache nand;
+    const auto file = std::make_shared<VectorVfsFile>(
+        MakeCardWithSecure(
+            MakePfs0WithFiles(MakeInstallTitle(Base, TitleType::Application, 0, 'a', '1'))),
+        "game.xci");
+    CHECK(ContentManager::InstallContainer(nand.cache, file, &VfsRawCopy) ==
+          ContentManager::InstallResult::BaseInstallAttempted);
+    CHECK_FALSE(nand.cache.HasEntry(Base, ContentRecordType::Meta));
+}
+
+TEST_CASE("Standalone non-bootable NCAs are not bootable game containers",
+          "[core][file_sys]") {
+    constexpr u64 Base = 0x0100ABCD00010000ULL;
+    constexpr u64 SubProgram = Base + 1;
+    constexpr u64 Switch2Edition = 0x0400F2C0115B6001ULL;
+    constexpr u64 Update = Base | 0x800;
+    constexpr u64 Dlc = Base + 0x1001;
+    constexpr u64 SysModule = 0x0100000000000001ULL;
+    constexpr u64 QLaunch = 0x0100000000001000ULL;
+    constexpr u64 Switch2Home = 0x0400000000001000ULL;
+
+    CHECK(FileSys::IsBaseApplicationTitleID(Base));
+    CHECK(FileSys::IsBaseApplicationTitleID(SubProgram));
+    CHECK(FileSys::IsBaseApplicationTitleID(Switch2Edition));
+    CHECK_FALSE(FileSys::IsBaseApplicationTitleID(0));
+    CHECK_FALSE(FileSys::IsBaseApplicationTitleID(Update));
+    CHECK_FALSE(FileSys::IsBaseApplicationTitleID(Dlc));
+    CHECK_FALSE(FileSys::IsBaseApplicationTitleID(SysModule));
+    CHECK_FALSE(FileSys::IsBaseApplicationTitleID(QLaunch));
+    CHECK_FALSE(FileSys::IsBaseApplicationTitleID(Switch2Home));
+
+    const auto exefs = MakePfs0WithFiles({{"main", {0}}, {"main.npdm", {0}}});
+    const auto non_exefs = MakePfs0WithFiles({{"readme.txt", {0}}});
+
+    const auto make_named = [](std::vector<u8> bytes, std::string name) -> VirtualFile {
+        return std::make_shared<VectorVfsFile>(std::move(bytes), std::move(name));
+    };
+
+    const auto make_bktr = [&](u64 title_id) {
+        auto bytes = MakeDiscoveryNca(title_id, NcaHeader::ContentType::Program, exefs);
+        NcaFsHeader fs{};
+        std::memcpy(&fs, bytes.data() + sizeof(NcaHeader), sizeof(fs));
+        fs.encryption_type = NcaFsHeader::EncryptionType::AesCtrEx;
+        Put(bytes, sizeof(NcaHeader), fs);
+        return make_named(std::move(bytes), "update_bktr.nca");
+    };
+
+    const auto base_nca =
+        make_named(MakeDiscoveryNca(Base, NcaHeader::ContentType::Program, exefs), "base.nca");
+    const auto exe_update_nca =
+        make_named(MakeDiscoveryNca(Update, NcaHeader::ContentType::Program, exefs), "update.nca");
+    const auto bktr_update_nca = make_bktr(Update);
+    const auto dlc_nca =
+        make_named(MakeDiscoveryNca(Dlc, NcaHeader::ContentType::PublicData, non_exefs), "dlc.nca");
+    const auto data_nca =
+        make_named(MakeDiscoveryNca(Dlc, NcaHeader::ContentType::Data, non_exefs), "data.nca");
+    const auto control_nca = make_named(
+        MakeDiscoveryNca(Base, NcaHeader::ContentType::Control, non_exefs), "control.nca");
+    const auto meta_nca =
+        make_named(MakeDiscoveryNca(Base, NcaHeader::ContentType::Meta, non_exefs), "meta.cnmt.nca");
+    const auto manual_nca =
+        make_named(MakeDiscoveryNca(Base, NcaHeader::ContentType::Manual, non_exefs), "manual.nca");
+    const auto sysmodule_nca = make_named(
+        MakeDiscoveryNca(SysModule, NcaHeader::ContentType::Program, exefs), "sysmodule.nca");
+    const auto qlaunch_nca =
+        make_named(MakeDiscoveryNca(QLaunch, NcaHeader::ContentType::Program, exefs), "qlaunch.nca");
+    const auto no_exefs_nca =
+        make_named(MakeDiscoveryNca(Base, NcaHeader::ContentType::Program, non_exefs), "noexefs.nca");
+    const auto corrupt_nca = make_named(std::vector<u8>(0xC00, 0xA5), "corrupt.nca");
+
+    CHECK(Loader::IsBootableGameContainer(base_nca, Loader::FileType::NCA));
+    for (const auto& rejected : {exe_update_nca, bktr_update_nca, dlc_nca, data_nca, control_nca,
+                                 meta_nca, manual_nca, sysmodule_nca, qlaunch_nca, no_exefs_nca,
+                                 corrupt_nca}) {
+        CAPTURE(rejected->GetName());
+        CHECK_FALSE(Loader::IsBootableGameContainer(rejected, Loader::FileType::NCA));
+        CHECK(Loader::GetContainerProgramStatus(rejected, Loader::FileType::NCA) ==
+              Loader::ResultStatus::ErrorNCANotProgram);
+    }
+
+    // Null-file NCA getters must not crash.
+    const NCA null_nca{nullptr};
+    CHECK(null_nca.GetStatus() == Loader::ResultStatus::ErrorNullFile);
+    CHECK(null_nca.GetTitleId() == 0);
+    CHECK(null_nca.GetSDKVersion() == 0);
+    CHECK(null_nca.GetKeyGeneration() == 0);
 }
 
 } // namespace

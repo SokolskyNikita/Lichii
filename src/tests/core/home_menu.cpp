@@ -15,6 +15,7 @@
 
 #include "common/common_funcs.h"
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/file_sys/content_archive.h"
@@ -23,15 +24,25 @@
 #include "core/file_sys/patch_manager.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/vfs/vfs_vector.h"
+#include "core/hle/ipc.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_scoped_resource_reservation.h"
+#include "core/hle/kernel/k_server_session.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/service/am/am_types.h"
+#include "core/hle/service/am/applet_manager.h"
 #include "core/hle/service/am/process_creation.h"
+#include "core/hle/service/am/service/application_creator.h"
+#include "core/hle/service/am/service/storage.h"
+#include "core/hle/service/am/window_system.h"
 #include "core/hle/service/ns/application_manager_interface.h"
 #include "core/hle/service/ns/game_list_applications.h"
 #include "core/hle/service/os/process.h"
+#include "core/hle/service/server_manager.h"
 #include "core/loader/deconstructed_rom_directory.h"
+#include "core/loader/nca.h"
+#include "core/memory.h"
 #include "tests/core/system_test_context.h"
 
 using Service::AM::AppletProgramId;
@@ -48,7 +59,7 @@ void Put(std::vector<u8>& out, size_t offset, const T& value) {
 }
 
 // An NPDM with its ACID at 0x100 and its ACI0 after it, in the Switch 1 or the Switch 2 layout.
-std::vector<u8> MakeNpdm(bool switch2) {
+std::vector<u8> MakeNpdm(bool switch2, u64 program_id = 0) {
     const u32 shift = switch2 ? 0x100 : 0;
     std::vector<u8> bytes(0x480 + shift);
     std::memcpy(bytes.data(), "META", 4);
@@ -64,15 +75,14 @@ std::vector<u8> MakeNpdm(bool switch2) {
     Put(bytes, 0x424 + shift, u32{0x1C});
     Put(bytes, 0x430 + shift, u32{0x60});
     Put(bytes, 0x434 + shift, u32{8});
+    Put(bytes, 0x410 + shift, program_id);
     return bytes;
 }
 
-// A decrypted program NCA whose ExeFS holds main and the NPDM. An update also gets a patch RomFS
-// section, which makes it unreadable without a base.
-FileSys::VirtualFile MakeProgramNca(u64 title_id, bool switch2, bool update) {
-    using namespace FileSys;
+// An ExeFS partition holding main and the NPDM.
+std::vector<u8> MakeExeFS(bool switch2, u64 program_id) {
     const std::vector<std::pair<std::string, std::vector<u8>>> files{
-        {"main", std::vector<u8>(0x10)}, {"main.npdm", MakeNpdm(switch2)}};
+        {"main", std::vector<u8>(0x10)}, {"main.npdm", MakeNpdm(switch2, program_id)}};
     std::vector<u8> exefs;
     Put(exefs, 0, Common::MakeMagic('P', 'F', 'S', '0'));
     Put(exefs, 4, u32{2});
@@ -92,6 +102,14 @@ FileSys::VirtualFile MakeProgramNca(u64 title_id, bool switch2, bool update) {
     for (const auto& file : files) {
         exefs.insert(exefs.end(), file.second.begin(), file.second.end());
     }
+    return exefs;
+}
+
+// A decrypted program NCA whose ExeFS holds main and the NPDM. An update also gets a patch RomFS
+// section, which makes it unreadable without a base.
+FileSys::VirtualFile MakeProgramNca(u64 title_id, bool switch2, bool update, u64 program_id = 0) {
+    using namespace FileSys;
+    const auto exefs = MakeExeFS(switch2, program_id);
 
     NcaHeader header{};
     header.magic = NcaHeader::MagicDecrypted;
@@ -179,11 +197,12 @@ TEST_CASE("A HOME Menu launch in a new session reaches the frontend that can boo
     Core::System system;
     constexpr u64 Switch2Title = 0x0400C3F00006E000ULL;
 
-    CHECK_FALSE(system.LaunchInNewSession(Switch2Title));
+    CHECK_FALSE(system.LaunchInNewSession({.program_id = Switch2Title}));
 
     std::optional<u64> launched;
-    system.RegisterLaunchInNewSessionCallback([&](u64 program_id) { launched = program_id; });
-    CHECK(system.LaunchInNewSession(Switch2Title));
+    system.RegisterLaunchInNewSessionCallback(
+        [&](Core::System::NewSessionLaunch launch) { launched = launch.program_id; });
+    CHECK(system.LaunchInNewSession({.program_id = Switch2Title}));
     CHECK(launched == Switch2Title);
 }
 
@@ -203,6 +222,204 @@ TEST_CASE("An installed Switch 2 update is detected without its base RomFS",
     system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::FrontendManual, &installed);
 
     CHECK(Service::AM::IsSwitch2Application(system, Title) == switch2_update);
+}
+
+TEST_CASE("A Switch 2 Edition update boots and lists its Switch 1 base as Switch 2",
+          "[core][file_sys][switch2]") {
+    // Metroid Prime 4: Beyond, whose Switch 2 Edition update declares the 04 program.
+    constexpr u64 Base = 0x010019A01E2F2000ULL;
+    constexpr u64 Edition = 0x040019A01E2F2000ULL;
+    const auto update_id = FileSys::GetUpdateTitleID(Base);
+    ScopedSystemTestContext environment;
+    Core::System system;
+    system.SetContentProvider(std::make_unique<FileSys::ContentProviderUnion>());
+    FileSys::ManualContentProvider installed;
+    const auto base = MakeProgramNca(Base, false, false, Base);
+    installed.AddEntry(FileSys::TitleType::Application, FileSys::ContentRecordType::Program, Base,
+                       base);
+    system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::FrontendManual, &installed);
+    const FileSys::PatchManager patch{Base, system.GetFileSystemController(),
+                                      system.GetContentProvider()};
+
+    CHECK_FALSE(Core::FindSwitch2Program(system, base, Base, 0));
+    CHECK(patch.GetSwitch2ProgramId(Edition) == Edition);
+
+    const bool switch2_update = GENERATE(true, false);
+    installed.AddEntryWithVersion(FileSys::TitleType::Update, FileSys::ContentRecordType::Program,
+                                  update_id, 0x90000, "1.9.0",
+                                  MakeProgramNca(update_id, switch2_update, true,
+                                                 switch2_update ? Edition : Base));
+
+    const auto expected = switch2_update ? std::optional{Edition} : std::nullopt;
+    CHECK(Core::FindSwitch2Program(system, base, Base, 0) == expected);
+    CHECK(patch.GetSwitch2ProgramId(std::nullopt) == expected);
+    CHECK_FALSE(Core::FindSwitch2Program(base, Base, 0));
+    CHECK(Service::AM::IsSwitch2Application(system, Base) == switch2_update);
+    Loader::AppLoader_NCA loader{base};
+    CHECK(loader.ReadBootVersion(system) == "1.9.0");
+    // An extracted NSP boots its own ExeFS, not the update's.
+    const auto extracted =
+        std::make_shared<FileSys::VectorVfsFile>(MakeExeFS(false, Base), "extracted.nsp");
+    CHECK_FALSE(Core::FindSwitch2Program(system, extracted, Base, 0));
+
+    Settings::values.disabled_addons[Base] = {"Update"};
+    SCOPE_EXIT {
+        Settings::values.disabled_addons.erase(Base);
+    };
+    CHECK_FALSE(Core::FindSwitch2Program(system, base, Base, 0));
+    CHECK_FALSE(Service::AM::IsSwitch2Application(system, Base));
+    CHECK(loader.ReadBootVersion(system).empty());
+}
+
+TEST_CASE("HOME forwards an application only after Start through its CMIF accessor",
+          "[core][am][home_menu]") {
+    using namespace FileSys;
+    constexpr u64 NativeHome = 0x0400000000001000ULL;
+    constexpr u64 Forwarder = 0x0400486024DEC000ULL;
+    ScopedSystemTestContext environment;
+    ManualContentProvider provider;
+    Core::System system;
+    REQUIRE(system.Initialize());
+    provider.ReplaceApplicationPaths({{Forwarder, "forwarder.nup"}});
+    system.RegisterContentProvider(ContentProviderUnionSlot::FrontendManual, &provider);
+
+    auto& kernel = system.Kernel();
+    Kernel::KThread bootstrap{kernel};
+    REQUIRE(Kernel::KThread::InitializeDummyThread(system, &bootstrap, nullptr).IsSuccess());
+    kernel.SetCurrentEmuThread(&bootstrap);
+    kernel.Initialize();
+    SCOPE_EXIT {
+        system.CoreTiming().ClearPendingEvents();
+        kernel.Shutdown();
+        kernel.SetCurrentEmuThread(nullptr);
+        kernel.UnregisterKernelObject(&bootstrap);
+    };
+
+    auto [selection, loader] = Loader::AppLoader_DeconstructedRomDirectory::CreateNativeHomeExecutable(
+        MakeHomeExeFS(true, NativeHome, PoolPartition::System));
+    REQUIRE(selection == Loader::ResultStatus::Success);
+    Service::Process process{system};
+    Loader::ResultStatus load{};
+    REQUIRE(process.Initialize(*loader, load));
+    auto* const owner = process.GetHandle();
+    Kernel::KScopedResourceReservation reservation{
+        kernel, owner, Kernel::LimitableResource::ThreadCountMax};
+    REQUIRE(reservation.Succeeded());
+    auto* const client = Kernel::KThread::Create(kernel);
+    REQUIRE(client != nullptr);
+    REQUIRE(Kernel::KThread::InitializeUserThread(system, client, {}, 0, {}, 44, 0, owner)
+                .IsSuccess());
+    reservation.Commit();
+    Kernel::KThread::Register(kernel, client);
+    SCOPE_EXIT {
+        kernel.GlobalSchedulerContext().RemoveThread(client);
+        client->Close(kernel);
+    };
+
+    Service::AM::WindowSystem window{system};
+    Service::ServerManager server{system};
+    server.SkipLoop();
+    auto manager = std::make_shared<Service::SessionRequestManager>(kernel, server);
+    manager->SetSessionHandler(std::make_shared<Service::AM::IApplicationCreator>(system, window));
+    manager->ConvertToDomain();
+    Kernel::KServerSession session{kernel};
+    auto& memory = owner->GetMemory();
+    const auto tls = client->GetTlsAddress();
+    const auto request = [&](u32 object, u32 command, std::span<const u32> raw = {},
+                             u32 input_object = 0) {
+        std::array<u32_le, IPC::COMMAND_BUFFER_LENGTH> words{};
+        IPC::CommandHeader header{};
+        header.type.Assign(IPC::CommandType::Request);
+        header.data_size.Assign(static_cast<u32>(12 + raw.size() + (input_object != 0)));
+        std::memcpy(words.data(), &header, sizeof(header));
+        IPC::DomainMessageHeader domain{};
+        domain.command.Assign(IPC::DomainMessageHeader::CommandType::SendMessage);
+        domain.input_object_count.Assign(input_object != 0);
+        domain.size.Assign(static_cast<u32>((4 + raw.size()) * sizeof(u32)));
+        domain.object_id = object;
+        std::memcpy(words.data() + 4, &domain, sizeof(domain));
+        words[8] = 0x49434653;
+        words[10] = command;
+        std::copy(raw.begin(), raw.end(), words.begin() + 12);
+        if (input_object != 0) {
+            words[12 + raw.size()] = input_object;
+        }
+        memory.WriteBlock(tls, words.data(), sizeof(words));
+        Service::HLERequestContext ctx{kernel, memory, &session, client};
+        ctx.SetSessionRequestManager(manager);
+        REQUIRE(ctx.PopulateFromIncomingCommandBuffer(words.data()).IsSuccess());
+        REQUIRE(manager->CompleteSyncRequest(&session, ctx).IsSuccess());
+        REQUIRE(ctx.WriteToOutgoingCommandBuffer().IsSuccess());
+        memory.ReadBlock(tls, words.data(), sizeof(words));
+        REQUIRE(words[8] == 0x4f434653);
+        return words;
+    };
+
+    std::vector<u64> launches;
+    std::vector<std::vector<u8>> launch_parameters;
+    std::function<void()> reject_launch;
+    const std::array id{static_cast<u32>(Forwarder), static_cast<u32>(Forwarder >> 32)};
+    const auto create = [&](std::span<const u32> title) {
+        const auto reply = request(1, 0, title);
+        REQUIRE(reply[10] == ResultSuccess.raw);
+        const u32 accessor = reply[12];
+        REQUIRE(accessor > 1);
+        REQUIRE_FALSE(manager->DomainHandler(accessor - 1).expired());
+        return accessor;
+    };
+    const u32 accessor = create(id);
+    CHECK(launches.empty());
+    const auto app_id = request(accessor, 120);
+    CHECK(app_id[10] == ResultSuccess.raw);
+    CHECK(app_id[12] == id[0]);
+    CHECK(app_id[13] == id[1]);
+    CHECK(request(accessor, 20)[10] == ResultSuccess.raw);
+    CHECK(launches.empty());
+    CHECK(request(accessor, 10)[10] != ResultSuccess.raw);
+    const std::vector<u8> account_parameter{0x1b, 0x27};
+    const auto storage = manager->AppendDomainHandler(
+        std::make_shared<Service::AM::IStorage>(system, std::vector<u8>{account_parameter}));
+    const std::array account_kind{static_cast<u32>(Service::AM::LaunchParameterKind::AccountPreselectedUser)};
+    CHECK(request(accessor, 121, account_kind, static_cast<u32>(storage))[10] ==
+          ResultSuccess.raw);
+    system.RegisterLaunchInNewSessionCallback([&](Core::System::NewSessionLaunch launch) {
+        launches.push_back(launch.program_id);
+        launch_parameters = std::move(launch.preselected_user_parameters);
+        reject_launch = std::move(launch.on_rejected);
+    });
+    CHECK(request(accessor, 10)[10] == ResultSuccess.raw);
+    CHECK(request(accessor, 10)[10] == ResultSuccess.raw);
+    CHECK(request(accessor, 20)[10] == ResultSuccess.raw);
+    CHECK(launches == std::vector<u64>{Forwarder});
+    REQUIRE(launch_parameters.size() == 1);
+    CHECK(launch_parameters.front() == account_parameter);
+    REQUIRE(reject_launch);
+    reject_launch();
+    CHECK(request(accessor, 1)[12] == 1);
+    CHECK(request(accessor, 30)[10] == ResultUnknown.raw);
+    CHECK(request(accessor, 10)[10] != ResultSuccess.raw);
+
+    const u32 cancelled = create(id);
+    CHECK(request(cancelled, 25)[10] == ResultSuccess.raw);
+    CHECK(request(cancelled, 1)[12] == 1);
+    CHECK(request(cancelled, 10)[10] != ResultSuccess.raw);
+    CHECK(launches == std::vector<u64>{Forwarder});
+}
+
+TEST_CASE("A HOME account parameter identifies a selected user only with a valid payload",
+          "[core][am][home_menu]") {
+    const Common::UUID uid{std::array<u8, 16>{1, 2, 3}};
+    std::vector<u8> parameter(0x88);
+    Put(parameter, 0, u32_le{0xC79497CA});
+    Put(parameter, 4, u32_le{1});
+    Put(parameter, 8, uid);
+    CHECK(Service::AM::ReadPreselectedUser(parameter) == uid);
+    CHECK_FALSE(Service::AM::ReadPreselectedUser(std::span{parameter}.first(0x18)));
+    Put(parameter, 4, u32_le{0});
+    CHECK_FALSE(Service::AM::ReadPreselectedUser(parameter));
+    Put(parameter, 4, u32_le{1});
+    Put(parameter, 8, Common::UUID{});
+    CHECK_FALSE(Service::AM::ReadPreselectedUser(parameter));
 }
 
 TEST_CASE("The HOME Menu lists game list applications next to installed ones",

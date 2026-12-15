@@ -88,6 +88,24 @@ else()
     target_link_libraries(input_common PRIVATE SDL3::SDL3)
     target_compile_definitions(input_common PRIVATE HAVE_SDL3)
 
+    if (ENABLE_RENHDRUM)
+        include(renhdrum.cmake)
+        target_sources(input_common PRIVATE
+            drivers/renhdrum_api.h
+            drivers/renhdrum_pad.cpp
+            drivers/renhdrum_pad.h
+            drivers/renhdrum_pro2.cpp
+            drivers/renhdrum_pro2.h
+            helpers/renhdrum_dualsense.cpp
+            helpers/renhdrum_dualsense.h)
+        target_link_libraries(input_common PRIVATE renhdrum)
+        target_compile_definitions(input_common PRIVATE HAVE_RENHDRUM)
+    endif()
+
+    if (WIN32)
+        target_link_libraries(input_common PRIVATE cfgmgr32)
+    endif()
+
     # C++/WinRT ships with the Windows SDK, not with MinGW.
     if (WIN32 AND MSVC)
         target_sources(input_common PRIVATE

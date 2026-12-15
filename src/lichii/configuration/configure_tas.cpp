@@ -11,16 +11,18 @@
 #include "qt_common/config/uisettings.h"
 #include "ui_configure_tas.h"
 #include "lichii/configuration/configure_tas.h"
+#include "lichii/spotlight/theme.h"
 
 ConfigureTasDialog::ConfigureTasDialog(QWidget* parent)
-    : QDialog(parent), ui(std::make_unique<Ui::ConfigureTas>()) {
+    : Spotlight::Dialog(parent), ui(std::make_unique<Ui::ConfigureTas>()) {
 
     ui->setupUi(this);
+    SetIcon(QStringLiteral("record"), Spotlight::Color::Accent());
+    SetSubtitle(tr("Tool-assisted input scripts"));
 
     setFocusPolicy(Qt::ClickFocus);
-    setWindowTitle(tr("TAS Configuration"));
 
-    connect(ui->tas_path_button, &QToolButton::pressed, this,
+    connect(ui->tas_path_button, &QPushButton::clicked, this,
             [this] { SetDirectory(DirectoryTarget::TAS, ui->tas_path_edit); });
 
     LoadConfiguration();
@@ -33,7 +35,6 @@ void ConfigureTasDialog::LoadConfiguration() {
         QString::fromStdString(Common::FS::GetEdenPathString(Common::FS::EdenPath::TASDir)));
     ui->tas_enable->setChecked(Settings::values.tas_enable.GetValue());
     ui->tas_loop_script->setChecked(Settings::values.tas_loop.GetValue());
-    ui->tas_pause_on_load->setChecked(Settings::values.pause_tas_on_load.GetValue());
     ui->tas_show_recording_dialog->setChecked(
         Settings::values.tas_show_recording_dialog.GetValue());
 }
@@ -42,7 +43,6 @@ void ConfigureTasDialog::ApplyConfiguration() {
     Common::FS::SetEdenPath(Common::FS::EdenPath::TASDir, ui->tas_path_edit->text().toStdString());
     Settings::values.tas_enable.SetValue(ui->tas_enable->isChecked());
     Settings::values.tas_loop.SetValue(ui->tas_loop_script->isChecked());
-    Settings::values.pause_tas_on_load.SetValue(ui->tas_pause_on_load->isChecked());
     Settings::values.tas_show_recording_dialog.SetValue(ui->tas_show_recording_dialog->isChecked());
 }
 
@@ -73,7 +73,7 @@ void ConfigureTasDialog::changeEvent(QEvent* event) {
         RetranslateUI();
     }
 
-    QDialog::changeEvent(event);
+    Spotlight::Dialog::changeEvent(event);
 }
 
 void ConfigureTasDialog::RetranslateUI() {

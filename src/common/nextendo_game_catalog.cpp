@@ -16,6 +16,7 @@
 #include "common/logging.h"
 #include "common/nextendo.h"
 #include "common/nextendo_game_catalog.h"
+#include "common/nextendo_switch2.h"
 #include "common/npln_patch_manifest.h"
 
 namespace Common::Nextendo {
@@ -90,14 +91,18 @@ std::optional<GameCatalog> ParseGameCatalog(const std::string& envelope,
     }
 }
 
+std::optional<GameCatalog> LoadCachedGameCatalog(std::string_view public_key) {
+    return ParseGameCatalog(FS::ReadStringFromFile(CachePath(), FS::FileType::BinaryFile),
+                            public_key, Now());
+}
+
 std::optional<GameCatalog> LoadGameCatalog(std::string_view client_id,
                                            std::string_view public_key) {
     if (!OnlinePlayActive()) {
         return std::nullopt;
     }
     const auto path = CachePath();
-    if (auto cached = ParseGameCatalog(FS::ReadStringFromFile(path, FS::FileType::BinaryFile),
-                                       public_key, Now())) {
+    if (auto cached = LoadCachedGameCatalog(public_key)) {
         return cached;
     }
     const auto envelope = FetchGameCatalog(client_id);
@@ -118,6 +123,22 @@ std::optional<GameCatalog> LoadGameCatalog(std::string_view client_id,
     return catalog;
 }
 
+bool IsTitleSupported(const GameCatalog& catalog, u64 title_id) {
+    if (title_id == 0) {
+        return false;
+    }
+    if (const auto it = catalog.titles.find(title_id); it != catalog.titles.end()) {
+        return it->second.enabled;
+    }
+    const u64 application = title_id & ~u64{0xFFF};
+    if (application != title_id) {
+        if (const auto it = catalog.titles.find(application); it != catalog.titles.end()) {
+            return it->second.enabled;
+        }
+    }
+    return FindSwitch2Title(title_id) != nullptr;
+}
+
 bool SameVersion(std::string_view a, std::string_view b) {
     if (a == b) {
         return true;
@@ -135,11 +156,22 @@ bool SameVersion(std::string_view a, std::string_view b) {
 
 std::optional<VersionVerdict> CheckGameVersion(const GameCatalog& catalog, u64 title_id,
                                                std::string_view version) {
-    const auto it = catalog.titles.find(title_id);
-    if (it == catalog.titles.end() || version.empty()) {
+    if (version.empty()) {
         return std::nullopt;
     }
-    const GameVersions& game = it->second;
+    GameVersions switch2;
+    const auto it = catalog.titles.find(title_id);
+    if (it == catalog.titles.end()) {
+        const auto* title = FindSwitch2Title(title_id);
+        if (title == nullptr) {
+            return std::nullopt;
+        }
+        switch2 = {.enabled = true,
+                   .policy = "exact",
+                   .accepted = {std::string{title->version}},
+                   .recommended = std::string{title->version}};
+    }
+    const GameVersions& game = it == catalog.titles.end() ? switch2 : it->second;
     if (!game.enabled) {
         return VersionVerdict{.kind = VersionVerdict::Kind::Disabled};
     }

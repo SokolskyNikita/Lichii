@@ -6,6 +6,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -20,6 +21,13 @@
 namespace Vulkan {
 
     class Device;
+
+/// The image memory admitted over the dense limit that is alive right now, and the hooks that keep
+/// that count true: an admitted allocation is marked when it is made, and gives its bytes back when
+/// the image that owns it is destroyed.
+[[nodiscard]] void* AdmittedImageMarker() noexcept;
+void NoteAdmittedImage(VmaAllocator allocator, VmaAllocation allocation) noexcept;
+void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
 
 /// Hints and requirements for the backing memory type of a commit
     enum class MemoryUsage {
@@ -135,6 +143,13 @@ namespace Vulkan {
             return failed_images.load(std::memory_order_relaxed);
         }
 
+        /// Registers a callback that reclaims cached transient images before VMA relaxes
+        /// budget enforcement or spills to host memory on VK_ERROR_OUT_OF_DEVICE_MEMORY.
+        void SetImageReclaimCallback(std::function<bool()> callback) noexcept {
+            std::scoped_lock lk{image_reclaim_mutex};
+            image_reclaim_callback = std::move(callback);
+        }
+
         /// Device-local bytes VMA placed in host memory (device heap over its budget) since the
         /// last call, on a discrete GPU. Not a pressure event: the texture cache sizes its own
         /// answer to how much spilled (TextureCache::TickFrame).
@@ -207,6 +222,8 @@ namespace Vulkan {
         mutable std::atomic<s64> last_spill_log{0};
         mutable std::atomic<u64> spilled_bytes{0};   ///< Since the start of the session
         mutable std::atomic<u64> spill_pending{0};   ///< Since the last TakeSpilledBytes
+        mutable std::mutex image_reclaim_mutex;
+        mutable std::function<bool()> image_reclaim_callback;
         mutable std::atomic<u32> spill_logged{0};
         mutable std::mutex buffer_type_mutex;
         /// Memory type of device-local buffers by usage and flags (CreateBufferInSeparatePool).
