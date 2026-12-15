@@ -1362,7 +1362,8 @@ void KProcess::InitializeInterfaces(KernelCore& kernel) {
         if (this->Is64Bit()) {
         // One JIT code cache for all cores; MakeJit falls back to a cache per core where it can't.
         std::shared_ptr<Dynarmic::A64::SharedCodeCache> code_cache;
-#if defined(ARCHITECTURE_x86_64) || defined(ARCHITECTURE_arm64)
+        // Hosts where the shared code cache has been tested.
+#if defined(ARCHITECTURE_x86_64) || (defined(ARCHITECTURE_arm64) && (defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))))
         if (kernel.IsMulticore()) {
             code_cache = Dynarmic::A64::MakeSharedCodeCache();
         }

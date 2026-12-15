@@ -595,8 +595,8 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
         }
     }
 #elif defined(ARCHITECTURE_arm64)
-    // One code cache for all cores of the process, as on x86-64. 512 MiB of address space in four
-    // 128 MiB regions (a direct branch's reach), committed as used.
+    // One code cache for all cores of the process, as on x86-64: 512 MiB in four 128 MiB regions
+    // (a direct branch's reach).
     if (m_shared_code_cache && !config.enable_cycle_counting && page_table &&
         !config.check_halt_on_memory_access &&
         Settings::values.cpu_accuracy.GetValue() != Settings::CpuAccuracy::Paranoid) {

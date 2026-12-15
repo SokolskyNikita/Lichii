@@ -8,11 +8,18 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <thread>
 #include <vector>
+
+#if defined(__aarch64__) && !defined(_WIN32)
+#define JIT_SHARED_CACHE_ARM64_TESTS 1
+#include <sys/mman.h>
+#endif
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -302,20 +309,13 @@ TEST_CASE("Jits on one code cache run while others compile, invalidate and clear
     RunnersAndWriter();
 }
 
-#if defined(__aarch64__)
-
-#include <chrono>
-#include <cstring>
-#include <sys/mman.h>
+#ifdef JIT_SHARED_CACHE_ARM64_TESTS
 
 namespace {
 
-/// The arm64 backend's test setting: code cache regions of 2 MiB instead of 128 MiB, with links
-/// counted as out of a branch's reach beyond that. Read when a code cache is made.
-struct SmallRegions {
-    SmallRegions() { setenv("DYNARMIC_ARM64_REGION_SIZE", "0x200000", 1); }
-    ~SmallRegions() { unsetenv("DYNARMIC_ARM64_REGION_SIZE"); }
-};
+/// Code cache regions of 2 MiB instead of 128 MiB, with links counted as out of a branch's reach
+/// beyond that (UserConfig::code_cache_region_size).
+constexpr std::uint32_t SmallRegionSize = 2 * 1024 * 1024;
 
 constexpr u32 LdrX(u32 t, u32 n) { return 0xF9400000 | n << 5 | t; }
 constexpr u32 MovX(u32 d, u32 m) { return 0xAA0003E0 | m << 16 | d; }
@@ -404,7 +404,6 @@ u64 CallFunctions(A64::Jit& jit, CodeEnv& env, u64 first, u64 count, u64 stride)
 } // namespace
 
 TEST_CASE("Jits on one code cache of several regions link through veneers", "[jit_shared_cache]") {
-    const SmallRegions small_regions;
     constexpr size_t Cores = 4;
     constexpr u64 Functions = 8000;
     std::atomic<u32> increment{1};
@@ -422,6 +421,7 @@ TEST_CASE("Jits on one code cache of several regions link through veneers", "[ji
         config.processor_id = u8(i);
         config.shared_code_cache = cache;
         config.code_cache_size = 16 * 1024 * 1024;
+        config.code_cache_region_size = SmallRegionSize;
         config.enable_cycle_counting = false;
         jits.push_back(std::make_unique<A64::Jit>(config));
         envs[i]->jit = jits[i].get();
@@ -469,7 +469,6 @@ TEST_CASE("Jits on one code cache of several regions link through veneers", "[ji
 }
 
 TEST_CASE("Blocks out of a branch's reach link through veneers that follow their target", "[jit_shared_cache]") {
-    const SmallRegions small_regions;
     std::atomic<u32> increment{1};
     CodeEnv env;
     env.common_increment = &increment;
@@ -477,6 +476,7 @@ TEST_CASE("Blocks out of a branch's reach link through veneers that follow their
     config.callbacks = &env;
     config.counters = &env.counters;
     config.code_cache_size = 16 * 1024 * 1024;
+    config.code_cache_region_size = SmallRegionSize;
     config.enable_cycle_counting = false;
     A64::Jit jit{config};
     env.jit = &jit;
@@ -588,6 +588,7 @@ namespace {
 constexpr u64 BlockedBase = 0x4000;  // svc #5 (its callback waits to be released); svc #0
 constexpr u64 PlainBase = 0x5000;    // svc #0
 constexpr u64 PatchedBase = 0x6000;  // movz x5, #value; svc #0
+constexpr u64 OtherBase = 0x7000;    // svc #0
 
 /// Guest code whose svc #5 stays in its callback until released, as a slow service call does.
 class WaitEnv final : public A64::UserCallbacks {
@@ -733,26 +734,34 @@ TEST_CASE("One invalidation asked of every Jit of a code cache counts once", "[j
         }
     };
 
+    const auto run_other = [&](size_t i) {
+        envs[i].svc.reset();
+        jits[i]->SetPC(OtherBase);
+        while (!envs[i].svc) {
+            jits[i]->Run();
+        }
+    };
+
     REQUIRE(run(0) == 1);
+    run_other(0);
     // The program patches the code and tells every core's Jit.
-    envs[0].patched_value = 2;
     for (WaitEnv& env : envs) {
         env.patched_value = 2;
     }
     invalidate_on_all();
-    CHECK(requests() == 1);
     for (size_t i = 0; i < Jits; ++i) {
         CHECK(run(i) == 2);
     }
+    CHECK(requests() == 1);
     // The same range again after its block was compiled anew: a new request, once.
     for (WaitEnv& env : envs) {
         env.patched_value = 3;
     }
     invalidate_on_all();
-    CHECK(requests() == 2);
     for (size_t i = 0; i < Jits; ++i) {
         CHECK(run(i) == 3);
     }
+    CHECK(requests() == 2);
     // Twice with no block compiled in between (patched and patched back): nothing to drop the second time,
     // and the code that runs is the latest.
     for (WaitEnv& env : envs) {
@@ -763,9 +772,23 @@ TEST_CASE("One invalidation asked of every Jit of a code cache counts once", "[j
         env.patched_value = 5;
     }
     invalidate_on_all();
-    CHECK(requests() == 3);
     for (size_t i = 0; i < Jits; ++i) {
         CHECK(run(i) == 5);
+    }
+    CHECK(requests() == 3);
+    // Applied by a Jit that compiled nothing (its block was compiled before), then asked again: no block
+    // can lie in the range, so no new request.
+    for (WaitEnv& env : envs) {
+        env.patched_value = 6;
+    }
+    invalidate_on_all();
+    run_other(0);
+    CHECK(requests() == 4);
+    invalidate_on_all();
+    run_other(0);
+    CHECK(requests() == 4);
+    for (size_t i = 0; i < Jits; ++i) {
+        CHECK(run(i) == 6);
     }
 }
 

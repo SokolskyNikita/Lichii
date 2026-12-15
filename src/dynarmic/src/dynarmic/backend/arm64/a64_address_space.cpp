@@ -337,7 +337,7 @@ static void* EmitExclusiveWrite128CallTrampoline(oaknut::CodeGenerator& code, co
 }
 
 A64AddressSpace::A64AddressSpace(const A64::UserConfig& conf, LookupBlock lookup_block)
-        : AddressSpace(conf.code_cache_size, conf.fastmem_pointer, true)
+        : AddressSpace(conf.code_cache_size, conf.fastmem_pointer, true, conf.code_cache_region_size)
         , conf(conf)
         , lookup_block(lookup_block) {
     EmitPrelude(prelude_info);

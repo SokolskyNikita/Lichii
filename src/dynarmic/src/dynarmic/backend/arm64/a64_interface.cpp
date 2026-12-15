@@ -51,11 +51,6 @@ inline void InstructionSynchronizationBarrier() {
 
 }  // namespace
 
-/// The code, block map and links of one or more Jits (UserConfig::shared_code_cache). Code runs
-/// while other Jits compile: lookups take `mutex` shared, emitting and invalidating take it
-/// exclusively, and a link changes with one aligned store. A dropped block's code stays until a
-/// full clear, which waits until no Jit runs code. Each Jit marks in its own `running` flag
-/// whether it runs code, so entering and leaving touch no cache line other Jits write.
 /// Each Jit keeps the blocks it looked up in a table of this size, so its dispatcher takes no lock for them.
 constexpr std::size_t lookup_cache_size = 1 << 13;
 
@@ -63,6 +58,32 @@ constexpr std::size_t LookupCacheIndex(u64 descriptor) {
     return static_cast<std::size_t>((descriptor >> 2) ^ (descriptor >> 15) ^ (descriptor >> 37)) & (lookup_cache_size - 1);
 }
 
+/// Whether two Jits' configs emit the same code, so that they can share it: every UserConfig field
+/// the arm64 A64 emitter and translator read, except the per-Jit ones read through the JIT state.
+static bool EmitSameCode(const UserConfig& a, const UserConfig& b) {
+    return a.page_table == b.page_table && a.page_table_address_space_bits == b.page_table_address_space_bits &&
+           a.page_table_pointer_mask == b.page_table_pointer_mask && a.page_table_log2_stride == b.page_table_log2_stride &&
+           a.page_table_marked_bit == b.page_table_marked_bit && a.page_table_sign_extension == b.page_table_sign_extension &&
+           a.silently_mirror_page_table == b.silently_mirror_page_table &&
+           a.absolute_offset_page_table == b.absolute_offset_page_table &&
+           a.detect_misaligned_access_via_page_table == b.detect_misaligned_access_via_page_table &&
+           a.only_detect_misalignment_via_page_table_on_page_boundary == b.only_detect_misalignment_via_page_table_on_page_boundary &&
+           a.fastmem_pointer == b.fastmem_pointer && a.recompile_on_fastmem_failure == b.recompile_on_fastmem_failure &&
+           a.fastmem_address_space_bits == b.fastmem_address_space_bits && a.silently_mirror_fastmem == b.silently_mirror_fastmem &&
+           a.optimizations == b.optimizations && a.unsafe_optimizations == b.unsafe_optimizations &&
+           a.hook_isb == b.hook_isb && a.cntfrq_el0 == b.cntfrq_el0 && a.ctr_el0 == b.ctr_el0 && a.dczid_el0 == b.dczid_el0 &&
+           a.check_halt_on_memory_access == b.check_halt_on_memory_access && a.wall_clock_cntpct == b.wall_clock_cntpct &&
+           a.enable_cycle_counting == b.enable_cycle_counting &&
+           a.define_unpredictable_behaviour == b.define_unpredictable_behaviour &&
+           a.very_verbose_debugging_output == b.very_verbose_debugging_output &&
+           a.code_cache_size == b.code_cache_size && a.code_cache_region_size == b.code_cache_region_size;
+}
+
+/// The code, block map and links of one or more Jits (UserConfig::shared_code_cache). Code runs
+/// while other Jits compile: lookups read the block map without a lock, emitting and invalidating
+/// take `mutex` exclusively, and a link changes with one aligned store. A dropped block's code stays
+/// until a full clear, which waits until no Jit runs code. Each Jit marks in its own `running` flag
+/// whether it runs code, so entering and leaving touch no cache line other Jits write.
 struct SharedCodeCache final {
     struct Member {
         volatile u32* halt_reason;
@@ -80,8 +101,7 @@ struct SharedCodeCache final {
                 // Faults come from JIT code, which never runs while its thread holds `mutex`.
                 // A fault drops at most the one block it happened in. That block's code stays and stays correct
                 // (its fastmem accesses take the slow path), its links are gone, and slot_drops makes every
-                // Jit look the block up again, so no Jit has to be halted for it. Halting all of them for each
-                // of the several hundred thousand faults of a load made loads slower than with private caches.
+                // Jit look the block up again, so no Jit has to be halted for it.
                 std::unique_lock fault_lock{mutex};
                 fault_count.fetch_add(1, std::memory_order_relaxed);
                 return address_space->HandleFastmemFault(host_pc);
@@ -91,8 +111,7 @@ struct SharedCodeCache final {
                 drops.fetch_add(1, std::memory_order_release);
             });
         } else {
-            ASSERT(jit_conf.page_table == conf->page_table && jit_conf.fastmem_pointer == conf->fastmem_pointer);
-            ASSERT(jit_conf.enable_cycle_counting == conf->enable_cycle_counting && jit_conf.optimizations == conf->optimizations);
+            ASSERT(EmitSameCode(jit_conf, *conf));
         }
         members.push_back(member);
     }
@@ -219,6 +238,9 @@ struct SharedCodeCache final {
     std::atomic<u64> drops{0};
     /// Fastmem faults, handled on the exception thread, not yet added to any Jit's counters.
     std::atomic<u64> fault_count{0};
+    /// InvalidateCacheRange calls that halted the Jits, not yet added to any Jit's counters (they come
+    /// from any thread, and a Jit's counters are written only by the thread that runs it).
+    std::atomic<u64> invalidation_requests{0};
     /// Bumped by every range invalidation: a block translated across one is translated again.
     std::atomic<u64> invalidations{0};
     std::atomic<bool> pending_clear{false};
@@ -322,9 +344,7 @@ struct Jit::Impl final {
         cache->has_pending_ranges.store(true, std::memory_order_release);
         cache->invalidations.fetch_add(1);
         cache->HaltAllLocked();
-        if (conf.counters) {
-            ++conf.counters->invalidation_requests;
-        }
+        cache->invalidation_requests.fetch_add(1, std::memory_order_relaxed);
     }
 
     void Reset() {
@@ -570,6 +590,9 @@ private:
         if (const u64 now = cache->drops.load(std::memory_order_acquire); now != counted_drops) {
             cache->TakeDroppedStats(*conf.counters);
             counted_drops = now;
+        }
+        if (cache->invalidation_requests.load(std::memory_order_relaxed) != 0) {
+            conf.counters->invalidation_requests += cache->invalidation_requests.exchange(0, std::memory_order_relaxed);
         }
         conf.counters->code_bytes = cache->used_code_bytes.load(std::memory_order_relaxed);
     }

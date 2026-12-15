@@ -32,8 +32,10 @@ namespace Dynarmic::Backend::Arm64 {
 class AddressSpace {
 public:
     /// `regions`: whether the cache may be a row of regions (EmitRegionPrelude), and so larger
-    /// than a direct branch reaches.
-    AddressSpace(std::size_t code_cache_size, std::optional<std::uintptr_t> fastmem_arena, bool regions = false);
+    /// than a direct branch reaches. `test_region_size`: regions of this size instead of
+    /// MaxRegionSize (UserConfig::code_cache_region_size, for tests).
+    AddressSpace(std::size_t code_cache_size, std::optional<std::uintptr_t> fastmem_arena, bool regions = false,
+                 std::size_t test_region_size = 0);
     virtual ~AddressSpace();
 
     virtual void GenerateIR(IR::Block& ir_block, IR::LocationDescriptor) const = 0;
@@ -119,8 +121,8 @@ protected:
 
     IR::Block ir_block;
     const std::size_t code_cache_size;
-    /// MaxRegionSize, or less for tests (DYNARMIC_ARM64_REGION_SIZE): links then count as out of
-    /// reach beyond it too.
+    /// MaxRegionSize, or less for tests (UserConfig::code_cache_region_size): links then count as
+    /// out of reach beyond it too.
     const std::size_t region_size;
     u64 cache_generation = 0;
     oaknut::CodeBlock mem;

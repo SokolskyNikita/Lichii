@@ -250,7 +250,6 @@ if ("arm64" IN_LIST ARCHITECTURE)
         # A64
         backend/arm64/a64_address_space.cpp
         backend/arm64/a64_address_space.h
-        backend/arm64/a64_core.h
         backend/arm64/a64_interface.cpp
     )
 endif()

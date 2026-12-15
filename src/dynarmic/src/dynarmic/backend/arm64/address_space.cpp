@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
-#include <cstdlib>
 #include <mutex>
 
 #include "dynarmic/backend/arm64/a64_address_space.h"
@@ -46,33 +45,25 @@ FastmemManager::FastmemManager(ExceptionHandler& eh, std::optional<std::uintptr_
     }
 }
 
-namespace {
-
-std::size_t RegionSizeSetting() {
-    const char* const value = std::getenv("DYNARMIC_ARM64_REGION_SIZE");
-    const unsigned long long bytes = value ? std::strtoull(value, nullptr, 0) : 0;
-    // At least a prelude and the megabyte kept free for the next block.
-    return bytes >= 2 * 1024 * 1024 && bytes < AddressSpace::MaxRegionSize ? static_cast<std::size_t>(bytes) & ~std::size_t{0xFFFF} : AddressSpace::MaxRegionSize;
-}
-
-}  // namespace
-
-AddressSpace::AddressSpace(std::size_t code_cache_size, std::optional<std::uintptr_t> fastmem_arena, bool use_regions)
+AddressSpace::AddressSpace(std::size_t code_cache_size, std::optional<std::uintptr_t> fastmem_arena, bool use_regions, std::size_t test_region_size)
     : ir_block{IR::LocationDescriptor{0}}
     , code_cache_size(code_cache_size)
-    , region_size(RegionSizeSetting())
+    , region_size(use_regions && test_region_size != 0 ? test_region_size : MaxRegionSize)
     , mem(code_cache_size)
     , code(mem.ptr(), mem.ptr())
     , fastmem_manager(exception_handler, fastmem_arena)
 {
-    // Whole regions only, but for a cache smaller than one.
     ASSERT((use_regions || code_cache_size <= MaxRegionSize) && "code_cache_size > 128 MiB not supported");
-    const std::size_t region_count = use_regions ? std::max<std::size_t>(1, code_cache_size / region_size) : 1;
+    // At least a prelude and the megabyte kept free for the next block.
+    ASSERT(region_size >= 2 * 1024 * 1024 && region_size <= MaxRegionSize && region_size % 0x10000 == 0);
+    // Whole regions only: a cache smaller than one region is one region of its size, and what is left
+    // after the last whole region is not used, so that no block lies out of a branch's reach of its prelude.
+    const std::size_t region_count = std::max<std::size_t>(1, code_cache_size / region_size);
     regions.resize(region_count);
     for (std::size_t i = 0; i < region_count; ++i) {
         Region& region = regions[i];
         region.begin = static_cast<std::ptrdiff_t>(i * region_size);
-        region.end = static_cast<std::ptrdiff_t>(region_count == 1 ? code_cache_size : (i + 1) * region_size);
+        region.end = static_cast<std::ptrdiff_t>(std::min(code_cache_size, (i + 1) * region_size));
         region.code_end = region.begin;
         region.veneer_begin = region.end;
     }
@@ -233,6 +224,7 @@ bool BranchReaches(CodePtr from, CodePtr to, std::size_t reach) {
 }
 
 u32 BranchInstruction(CodePtr from, CodePtr to) {
+    ASSERT(BranchReaches(from, to, AddressSpace::MaxRegionSize));
     return 0x14000000 | (static_cast<u32>((to - from) >> 2) & 0x03FFFFFF);
 }
 

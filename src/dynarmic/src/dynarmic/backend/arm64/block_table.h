@@ -15,9 +15,8 @@ namespace Dynarmic::Backend::Arm64 {
 using CodePtr = std::byte*;
 
 /// The code cache's map from a block's location descriptor to its entry point. Any thread may call Find at any
-/// time, without a lock: the dispatcher of every Jit of a shared cache does, and with one lock around the map those
-/// lookups waited behind every block being emitted (about 7 s per game load, summed over six cores). Everything
-/// else needs the caller to hold the cache's lock exclusively.
+/// time, without a lock, so that the dispatchers of a shared cache's Jits do not wait for blocks being emitted.
+/// Everything else needs the caller to hold the cache's lock exclusively.
 ///
 /// An open-addressing table of atomic slots. A key, once written, stays in its slot: dropping a block clears the
 /// slot's entry point, and the block compiled for the same location later takes the slot again. A full table is

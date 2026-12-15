@@ -214,11 +214,17 @@ struct UserConfig {
     // jump. An arm64 host uses whole multiples of 128MiB, the length of its jump (A32: 128MiB).
     std::uint32_t code_cache_size = 128 * 1024 * 1024;  // bytes
 
+    /// Testing only (arm64 backend): a code cache region of this many bytes instead of 128 MiB, a
+    /// multiple of 64 KiB and at least 2 MiB, so that a small cache has regions and veneers. 0: 128 MiB.
+    std::uint32_t code_cache_region_size = 0;
+
     /// x64 and arm64 backends: Jits made with the same cache (MakeSharedCodeCache) run each
     /// other's code. They must emulate one process (same page table and fastmem arena) and be
     /// destroyed together; on x64 they must also count no cycles and use compact_block_exits. On
-    /// arm64 their callbacks must be of one class, and the cache may be larger than 128 MiB. The
-    /// first Jit's config sizes the cache.
+    /// arm64 their callbacks must be of one class, and every field the emitted code depends on
+    /// must be the same (asserted when a Jit attaches): memory access, optimizations, system
+    /// registers, hook_isb, cycle counting and the cache size; the cache may be larger than 128 MiB.
+    /// The first Jit's config sizes the cache.
     std::shared_ptr<SharedCodeCache> shared_code_cache;
 
     /// Diagnostics: when set, the x64 backend counts here the dispatcher's C++ block lookups,
