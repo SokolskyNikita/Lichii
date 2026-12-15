@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <set>
 
@@ -136,8 +137,9 @@ AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_)
     }
 
     const auto base_index = nup->FindBasePackage();
-    const auto update_index = nup->FindBestUpdatePackage();
-    const auto selected = nup->SelectProgram();
+    const auto update_index = nup->FindEnabledUpdatePackage();
+    boot_update_package = update_index;
+    const auto selected = nup->SelectProgram(boot_update_package);
     if (!selected) {
         LOG_ERROR(Loader, "NUP container has no package with a usable ExeFS");
         return;
@@ -266,6 +268,14 @@ AppLoader::LoadResult AppLoader_NUP::Load(Kernel::KProcess& process, Core::Syste
     if (!has_program || secondary_loader == nullptr) {
         return {ResultStatus::ErrorNUPNoBasePackage, {}};
     }
+    if (const auto best = nup->FindBestUpdatePackage(); best != boot_update_package) {
+        const auto& packages = nup->GetPackages();
+        LOG_INFO(Loader, "NUP update v{} is switched off in Add-Ons; booting {}",
+                 packages[*best].version,
+                 boot_update_package
+                     ? fmt::format("update v{}", packages[*boot_update_package].version)
+                     : std::string{"the base"});
+    }
 
     const auto result = secondary_loader->Load(process, system);
     if (result.first != ResultStatus::Success) {
@@ -315,7 +325,7 @@ ResultStatus AppLoader_NUP::VerifyIntegrity(
 ResultStatus AppLoader_NUP::ReadRomFS(FileSys::VirtualFile& out_file) {
     const auto base_romfs =
         boot_base_package ? nup->GetRomFSDir(*boot_base_package) : FileSys::VirtualDir{};
-    auto update_index = nup->FindBestUpdatePackage();
+    auto update_index = boot_update_package;
     if (update_index && boot_base_package && *update_index != boot_program_package) {
         const auto& packages = nup->GetPackages();
         const u64 update_tid = packages[*update_index].title_id;
@@ -508,10 +518,31 @@ ResultStatus AppLoader_NUP::ReadMainBuildId(Core::System& system,
 }
 
 std::optional<std::string> AppLoader_NUP::ReadContainerUpdateVersion() const {
-    if (!has_program || !nup->FindBestUpdatePackage()) {
+    if (!has_program || !boot_update_package) {
         return std::nullopt;
     }
     return display_version;
+}
+
+std::vector<AppLoader_NUP::ContainerUpdate> AppLoader_NUP::ReadContainerUpdates() const {
+    std::vector<ContainerUpdate> updates;
+    if (!has_program) {
+        return updates;
+    }
+    for (const auto& package : nup->GetPackages()) {
+        if (package.kind == NupContainer::PackageKind::Update) {
+            updates.push_back({package.version, PackageDisplayVersion(package)});
+        }
+    }
+    // Updates of one version share an Add-Ons key, and the first of them is the one that boots.
+    std::ranges::stable_sort(updates, std::ranges::greater{}, &ContainerUpdate::version);
+    const auto repeated = std::ranges::unique(updates, {}, &ContainerUpdate::version);
+    updates.erase(repeated.begin(), repeated.end());
+    return updates;
+}
+
+std::optional<u64> AppLoader_NUP::ReadContainerUpdateSettingsId() const {
+    return has_program ? nup->UpdateSettingsTitleId() : std::nullopt;
 }
 
 } // namespace Loader
