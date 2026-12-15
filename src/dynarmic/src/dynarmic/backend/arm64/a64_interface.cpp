@@ -71,7 +71,8 @@ static bool EmitSameCode(const UserConfig& a, const UserConfig& b) {
            a.fastmem_pointer == b.fastmem_pointer && a.recompile_on_fastmem_failure == b.recompile_on_fastmem_failure &&
            a.fastmem_address_space_bits == b.fastmem_address_space_bits && a.silently_mirror_fastmem == b.silently_mirror_fastmem &&
            a.optimizations == b.optimizations && a.unsafe_optimizations == b.unsafe_optimizations &&
-           a.hook_isb == b.hook_isb && a.cntfrq_el0 == b.cntfrq_el0 && a.ctr_el0 == b.ctr_el0 && a.dczid_el0 == b.dczid_el0 &&
+           a.hook_isb == b.hook_isb && a.hook_data_cache_operations == b.hook_data_cache_operations &&
+           a.cntfrq_el0 == b.cntfrq_el0 && a.ctr_el0 == b.ctr_el0 && a.dczid_el0 == b.dczid_el0 &&
            a.check_halt_on_memory_access == b.check_halt_on_memory_access && a.wall_clock_cntpct == b.wall_clock_cntpct &&
            a.enable_cycle_counting == b.enable_cycle_counting &&
            a.define_unpredictable_behaviour == b.define_unpredictable_behaviour &&
@@ -225,7 +226,6 @@ struct SharedCodeCache final {
         counters.blocks_invalidated += stats.blocks_invalidated - counted.blocks_invalidated;
         counters.invalidated_bytes += stats.invalidated_bytes - counted.invalidated_bytes;
         counters.fastmem_recompiles += stats.fastmem_recompiles - counted.fastmem_recompiles;
-        counters.fastmem_faults += fault_count.exchange(0, std::memory_order_relaxed);
         counted = stats;
     }
 
@@ -597,6 +597,10 @@ private:
         if (const u64 now = cache->drops.load(std::memory_order_acquire); now != counted_drops) {
             cache->TakeDroppedStats(*conf.counters);
             counted_drops = now;
+        }
+        // Faults that drop no block (the access was already marked) change no drop count.
+        if (cache->fault_count.load(std::memory_order_relaxed) != 0) {
+            conf.counters->fastmem_faults += cache->fault_count.exchange(0, std::memory_order_relaxed);
         }
         if (cache->invalidation_requests.load(std::memory_order_relaxed) != 0) {
             conf.counters->invalidation_requests += cache->invalidation_requests.exchange(0, std::memory_order_relaxed);

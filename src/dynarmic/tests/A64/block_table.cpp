@@ -14,7 +14,7 @@ using namespace Dynarmic::Backend::Arm64;
 namespace {
 // An entry point that names its key and a version, so a reader can tell a right answer from a wrong one.
 CodePtr EntryPoint(u64 key, u64 version) {
-    return reinterpret_cast<CodePtr>((key << 16) | (version & 0xffff) | 1);
+    return reinterpret_cast<CodePtr>((key << 16) | ((version & 0x7fff) << 1) | 1);
 }
 }  // namespace
 
@@ -80,20 +80,22 @@ TEST_CASE("A64: the block table is read while it is written", "[a64]") {
         });
     }
     // One writer, as under the cache's lock: insert all (the table grows under the readers), then drop and
-    // re-insert with new versions.
+    // re-insert with new versions. Failures are counted, not thrown, so the readers are joined first.
+    u64 writer_failures = 0;
     for (u64 key = 0; key < count; ++key) {
-        REQUIRE(table.Insert(key * 4, EntryPoint(key, 0)));
+        writer_failures += !table.Insert(key * 4, EntryPoint(key, 0));
     }
     for (u64 version = 1; version <= 4; ++version) {
         for (u64 key = 0; key < count; ++key) {
-            REQUIRE(table.Erase(key * 4) == EntryPoint(key, version - 1));
-            REQUIRE(table.Insert(key * 4, EntryPoint(key, version)));
+            writer_failures += table.Erase(key * 4) != EntryPoint(key, version - 1);
+            writer_failures += !table.Insert(key * 4, EntryPoint(key, version));
         }
     }
     stop.store(true);
     for (std::thread& reader : readers) {
         reader.join();
     }
+    REQUIRE(writer_failures == 0);
     REQUIRE(wrong.load() == 0);
     REQUIRE(found.load() > 0);
     for (u64 key = 0; key < count; ++key) {

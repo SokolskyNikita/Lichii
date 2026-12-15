@@ -415,6 +415,9 @@ TEST_CASE("Jits on one code cache of several regions link through veneers", "[ji
     std::atomic<u64> bad_sums{0};
     std::atomic<size_t> finished{0};
     const auto cache = A64::MakeSharedCodeCache();
+    if (!cache) {
+        SKIP("This build does not share executable memory");
+    }
     std::vector<std::unique_ptr<CodeEnv>> envs;
     std::vector<std::unique_ptr<A64::Jit>> jits;
     for (size_t i = 0; i <= Cores; ++i) {
@@ -554,6 +557,9 @@ TEST_CASE(FastmemFaultTestName, "[jit_shared_cache]") {
     std::atomic<u64> callback_reads{0};
     std::atomic<u64> bad_sums{0};
     const auto cache = A64::MakeSharedCodeCache();
+    if (!cache) {
+        SKIP("This build does not share executable memory");
+    }
     std::vector<std::unique_ptr<CodeEnv>> envs;
     std::vector<std::unique_ptr<A64::Jit>> jits;
     for (size_t i = 0; i < Cores; ++i) {
@@ -685,6 +691,9 @@ bool WaitFor(Condition condition, std::chrono::milliseconds limit) {
 TEST_CASE("A Jit waiting for a cache clear returns for another halt", "[jit_shared_cache]") {
     ExclusiveMonitor monitor{2};
     const auto cache = A64::MakeSharedCodeCache();
+    if (!cache) {
+        SKIP("This build does not share executable memory");
+    }
     WaitEnv blocked_env, waiting_env;
     A64::Jit blocked{WaitConfig(blocked_env, monitor, cache, 0)};
     A64::Jit waiting{WaitConfig(waiting_env, monitor, cache, 1)};
@@ -733,6 +742,9 @@ TEST_CASE("One invalidation asked of every Jit of a code cache counts once", "[j
     constexpr size_t Jits = 6;
     ExclusiveMonitor monitor{Jits};
     const auto cache = A64::MakeSharedCodeCache();
+    if (!cache) {
+        SKIP("This build does not share executable memory");
+    }
     std::array<WaitEnv, Jits> envs;
     std::vector<std::unique_ptr<A64::Jit>> jits;
     for (size_t i = 0; i < Jits; ++i) {

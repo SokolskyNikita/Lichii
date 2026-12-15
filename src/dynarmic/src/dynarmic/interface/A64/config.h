@@ -223,7 +223,8 @@ struct UserConfig {
     /// destroyed together; on x64 they must also count no cycles and use compact_block_exits. On
     /// arm64 their callbacks must be of one class, and every field the emitted code depends on
     /// must be the same (asserted when a Jit attaches): memory access, optimizations, system
-    /// registers, hook_isb, cycle counting and the cache size; the cache may be larger than 128 MiB.
+    /// registers, hook_isb, hook_data_cache_operations, cycle counting and the cache size; the
+    /// cache may be larger than 128 MiB.
     /// The first Jit's config sizes the cache.
     std::shared_ptr<SharedCodeCache> shared_code_cache;
 
