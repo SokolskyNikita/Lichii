@@ -37,11 +37,13 @@
 #include "common/fs/file.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/settings.h"
 #include "common/string_util.h"
 #include "common/swap.h"
 #include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/control_metadata.h"
+#include "core/file_sys/patch_manager.h"
 #include "core/file_sys/program_metadata.h"
 #include "core/file_sys/vfs/vfs_offset.h"
 
@@ -1207,7 +1209,76 @@ std::optional<u64> NupContainer::GetEditionProgramId(u64 title_id) {
            (GetBaseTitleIDWithProgramIndex(title_id, 1) & 0x00FFFFFFFFFFFFFFULL);
 }
 
+std::optional<u64> NupContainer::UpdateSettingsTitleId() {
+    if (!update_settings_title_id) {
+        update_settings_title_id = [this]() -> std::optional<u64> {
+            const auto base = FindBasePackage();
+            // A container with several programs picks its base and update per program.
+            if (status != Loader::ResultStatus::Success || !base ||
+                std::ranges::count(packages, PackageKind::Base, &PackageInfo::kind) != 1) {
+                return std::nullopt;
+            }
+            const auto exefs = GetExeFSDir(*base);
+            if (!exefs || !IsDirectoryExeFS(exefs)) {
+                return std::nullopt;
+            }
+            // Every update has to boot as the base's own program: not another program's update
+            // (a Switch 2 Edition over a Switch 1 base), and not an Edition program nested in it.
+            const u64 title_id = packages[*base].title_id;
+            if (title_id == 0) {
+                return std::nullopt;
+            }
+            // A base without a RomFS cannot boot alone when an update brings one.
+            const bool base_has_romfs = packages[*base].romfs_dir != NoDir;
+            for (std::size_t i = 0; i < packages.size(); ++i) {
+                if (packages[i].kind != PackageKind::Update) {
+                    continue;
+                }
+                const auto selected = SelectProgram(i);
+                if (!selected || !selected->embedded_program_path.empty() ||
+                    selected->program_id != title_id ||
+                    (selected->package_index != i && GetExeFSDir(i) != nullptr) ||
+                    (!base_has_romfs && packages[i].romfs_dir != NoDir)) {
+                    return std::nullopt;
+                }
+            }
+            return title_id;
+        }();
+    }
+    return *update_settings_title_id;
+}
+
+std::optional<std::size_t> NupContainer::FindEnabledUpdatePackage() {
+    const auto title_id = UpdateSettingsTitleId();
+    if (!title_id) {
+        return FindBestUpdatePackage();
+    }
+    const auto it = Settings::values.disabled_addons.find(*title_id);
+    if (it == Settings::values.disabled_addons.end()) {
+        return FindBestUpdatePackage();
+    }
+    std::optional<std::size_t> best;
+    for (std::size_t i = 0; i < packages.size(); ++i) {
+        if (packages[i].kind != PackageKind::Update ||
+            IsUpdateDisabled(it->second, packages[i].version)) {
+            continue;
+        }
+        if (!best || packages[i].version > packages[*best].version) {
+            best = i;
+        }
+    }
+    return best;
+}
+
 std::optional<NupContainer::ProgramSelection> NupContainer::SelectProgram() {
+    if (status != Loader::ResultStatus::Success) {
+        return std::nullopt;
+    }
+    return SelectProgram(FindEnabledUpdatePackage());
+}
+
+std::optional<NupContainer::ProgramSelection> NupContainer::SelectProgram(
+    std::optional<std::size_t> update) {
     if (status != Loader::ResultStatus::Success) {
         return std::nullopt;
     }
@@ -1233,7 +1304,6 @@ std::optional<NupContainer::ProgramSelection> NupContainer::SelectProgram() {
             }
         }
     }
-    const auto update = FindBestUpdatePackage();
     auto base_exefs = base ? GetExeFSDir(*base) : nullptr;
     auto update_exefs = update ? GetExeFSDir(*update) : nullptr;
     const auto select_base = [&]() -> std::optional<ProgramSelection> {

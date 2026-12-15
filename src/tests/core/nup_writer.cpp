@@ -633,6 +633,171 @@ Loader::ResultStatus StatusAfterPatch(std::string nup, Patch&& patch) {
 
 } // namespace
 
+TEST_CASE("NUP boots the newest update Add-Ons leave on, else the base", "[nup][boot-inputs]") {
+    TempDir tmp;
+    const auto root = tmp.path / "dump";
+    Put(root / "base/exefs/main", "base main");
+    Put(root / "base/exefs/main.npdm", EditionNpdm(TitleId, true));
+    Put(root / "base/romfs/title.bin", "base title");
+    for (const std::string version : {"65536", "131072"}) {
+        Put(root / "updates" / version / "exefs/main", version + " main");
+        Put(root / "updates" / version / "exefs/main.npdm", EditionNpdm(TitleId, true));
+        Put(root / "updates" / version / "romfs/title.bin", version + " title");
+    }
+    const auto archive = tmp.path / "game.nup";
+    REQUIRE(FileSys::Nup::PackDump(root, archive) == FileSys::Nup::PackResult::Success);
+
+    const auto previous_disabled = Settings::values.disabled_addons;
+    SCOPE_EXIT { Settings::values.disabled_addons = previous_disabled; };
+    Settings::values.disabled_addons.erase(TitleId);
+    std::string booted = "131072";
+    SECTION("no add-on setting") {}
+    SECTION("only other add-ons are off") {
+        Settings::values.disabled_addons[TitleId] = {"DLC", "Update (NAND)"};
+    }
+    SECTION("the newest update is off") {
+        Settings::values.disabled_addons[TitleId] = {"Update@131072"};
+        booted = "65536";
+    }
+    SECTION("both updates are off") {
+        Settings::values.disabled_addons[TitleId] = {"Update@131072", "Update@65536"};
+        booted = "base";
+    }
+    SECTION("all updates are off") {
+        Settings::values.disabled_addons[TitleId] = {"Update"};
+        booted = "base";
+    }
+
+    const auto vfs = std::make_shared<FileSys::RealVfsFilesystem>();
+    const auto file = vfs->OpenFile(archive.string(), FileSys::OpenMode::Read);
+    NupContainer nup{file};
+    REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+    CHECK(nup.UpdateSettingsTitleId() == TitleId);
+    const auto selected = nup.SelectProgram();
+    REQUIRE(selected);
+    CHECK(PackedTree(selected->exefs).at("main") == booted + " main");
+
+    Loader::AppLoader_NUP loader{file};
+    FileSys::VirtualFile image;
+    REQUIRE(loader.ReadRomFS(image) == Loader::ResultStatus::Success);
+    const auto extracted = FileSys::ExtractRomFS(image);
+    REQUIRE(extracted);
+    CHECK(PackedTree(extracted).at("title.bin") == booted + " title");
+    std::string display_version;
+    (void)loader.ReadDisplayVersion(display_version);
+    if (booted == "base") {
+        CHECK(display_version != "2.0.0");
+        CHECK(display_version != "1.0.0");
+        CHECK_FALSE(loader.ReadContainerUpdateVersion());
+    } else {
+        CHECK(display_version == (booted == "131072" ? "2.0.0" : "1.0.0"));
+        CHECK(loader.ReadContainerUpdateVersion() == display_version);
+    }
+    u64 program_id{};
+    REQUIRE(loader.ReadProgramId(program_id) == Loader::ResultStatus::Success);
+    CHECK(program_id == TitleId);
+    const auto updates = loader.ReadContainerUpdates();
+    REQUIRE(updates.size() == 2);
+    CHECK(updates[0].version == 131072);
+    CHECK(updates[1].version == 65536);
+    CHECK(loader.ReadContainerUpdateSettingsId() == TitleId);
+}
+
+TEST_CASE("NUP add-on settings of the base do not switch off another program's update",
+          "[nup][boot-inputs]") {
+    constexpr u64 LegacyId = 0x0100ABCD00010000ULL;
+    TempDir tmp;
+    const auto root = tmp.path / "dump";
+    Put(root / "base/exefs/main", "base main");
+    Put(root / "base/exefs/main.npdm", EditionNpdm(LegacyId, false));
+    Put(root / "base/romfs/title.bin", "base title");
+    Put(root / "updates/65536/exefs/main", "update main");
+    Put(root / "updates/65536/exefs/main.npdm", EditionNpdm(TitleId + 1, true));
+    Put(root / "updates/65536/romfs/title.bin", "update title");
+    const auto archive = tmp.path / "game.nup";
+    REQUIRE(FileSys::Nup::PackDump(root, archive) == FileSys::Nup::PackResult::Success);
+
+    const auto previous_disabled = Settings::values.disabled_addons;
+    SCOPE_EXIT { Settings::values.disabled_addons = previous_disabled; };
+    Settings::values.disabled_addons[LegacyId] = {"Update"};
+
+    FileSys::RealVfsFilesystem real;
+    NupContainer nup{real.OpenFile(archive.string(), FileSys::OpenMode::Read)};
+    REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+    CHECK_FALSE(nup.UpdateSettingsTitleId());
+    CHECK(nup.FindEnabledUpdatePackage() == nup.FindBestUpdatePackage());
+}
+
+TEST_CASE("NUP add-on settings do not switch off an update that brings the only RomFS",
+          "[nup][boot-inputs]") {
+    TempDir tmp;
+    const auto root = tmp.path / "dump";
+    Put(root / "base/exefs/main", "base main");
+    Put(root / "base/exefs/main.npdm", EditionNpdm(TitleId, true));
+    Put(root / "updates/65536/exefs/main", "update main");
+    Put(root / "updates/65536/exefs/main.npdm", EditionNpdm(TitleId, true));
+    Put(root / "updates/65536/romfs/title.bin", "update title");
+    const auto archive = tmp.path / "game.nup";
+    REQUIRE(FileSys::Nup::PackDump(root, archive) == FileSys::Nup::PackResult::Success);
+
+    const auto previous_disabled = Settings::values.disabled_addons;
+    SCOPE_EXIT { Settings::values.disabled_addons = previous_disabled; };
+    Settings::values.disabled_addons[TitleId] = {"Update"};
+
+    FileSys::RealVfsFilesystem real;
+    NupContainer nup{real.OpenFile(archive.string(), FileSys::OpenMode::Read)};
+    REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+    CHECK_FALSE(nup.UpdateSettingsTitleId());
+    CHECK(nup.FindEnabledUpdatePackage() == nup.FindBestUpdatePackage());
+    const auto selected = nup.SelectProgram();
+    REQUIRE(selected);
+    CHECK(PackedTree(selected->exefs).at("main") == "update main");
+}
+
+TEST_CASE("NUP updates of one version are listed once", "[nup][boot-inputs]") {
+    TempDir tmp;
+    const auto root = tmp.path / "dump";
+    Put(root / "base/exefs/main", "base main");
+    Put(root / "base/exefs/main.npdm", EditionNpdm(TitleId, true));
+    Put(root / "base/romfs/title.bin", "base title");
+    for (const std::string dir : {"65536", "065536", "131072"}) {
+        Put(root / "updates" / dir / "exefs/main", dir + " main");
+        Put(root / "updates" / dir / "exefs/main.npdm", EditionNpdm(TitleId, true));
+    }
+    const auto archive = tmp.path / "game.nup";
+    REQUIRE(FileSys::Nup::PackDump(root, archive) == FileSys::Nup::PackResult::Success);
+
+    const auto vfs = std::make_shared<FileSys::RealVfsFilesystem>();
+    Loader::AppLoader_NUP loader{vfs->OpenFile(archive.string(), FileSys::OpenMode::Read)};
+    const auto updates = loader.ReadContainerUpdates();
+    REQUIRE(updates.size() == 2);
+    CHECK(updates[0].version == 131072);
+    CHECK(updates[1].version == 65536);
+}
+
+TEST_CASE("NUP add-on settings do not switch off a standalone update", "[nup][boot-inputs]") {
+    TempDir tmp;
+    const auto root = tmp.path / "dump";
+    Put(root / "updates/65536/exefs/main", "update main");
+    Put(root / "updates/65536/exefs/main.npdm", EditionNpdm(TitleId, true));
+    Put(root / "updates/65536/romfs/title.bin", "update title");
+    const auto archive = tmp.path / "game.nup";
+    REQUIRE(FileSys::Nup::PackDump(root, archive) == FileSys::Nup::PackResult::Success);
+
+    const auto previous_disabled = Settings::values.disabled_addons;
+    SCOPE_EXIT { Settings::values.disabled_addons = previous_disabled; };
+    Settings::values.disabled_addons[TitleId] = {"Update"};
+
+    FileSys::RealVfsFilesystem real;
+    NupContainer nup{real.OpenFile(archive.string(), FileSys::OpenMode::Read)};
+    REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+    CHECK_FALSE(nup.UpdateSettingsTitleId());
+    CHECK(nup.FindEnabledUpdatePackage() == nup.FindBestUpdatePackage());
+    const auto selected = nup.SelectProgram();
+    REQUIRE(selected);
+    CHECK(PackedTree(selected->exefs).at("main") == "update main");
+}
+
 TEST_CASE("NUP packs base, updates and add-ons and reads back through NupContainer", "[nup]") {
     TempDir t;
     const auto root = t.path / "Game";
@@ -1734,6 +1899,8 @@ TEST_CASE("NUP boot and platform probe use the same program's ExeFS", "[nup][boo
     bool have_marked_pack = false;
     bool have_case_collision = false;
     char expected_build = 'B';
+    const auto previous_disabled = Settings::values.disabled_addons;
+    SCOPE_EXIT { Settings::values.disabled_addons = previous_disabled; };
 
     SECTION("legacy update program 0 does not replace native program 1") {}
     SECTION("native update for program 1 supersedes its base") {
@@ -1789,6 +1956,12 @@ TEST_CASE("NUP boot and platform probe use the same program's ExeFS", "[nup][boo
         base_switch2 = false;
         embedded_id = edition_program;
         expected_build = 'E';
+    }
+    SECTION("an add-on setting of the legacy base does not switch off the Edition's update") {
+        base_switch2 = false;
+        embedded_id = edition_program;
+        expected_build = 'E';
+        Settings::values.disabled_addons[legacy_program] = {"Update"};
     }
     SECTION("a legacy base ignores an unrelated native sibling") {
         base_switch2 = false;
@@ -2483,6 +2656,7 @@ TEST_CASE("Multi-program Switch 2 Edition NUP mounts distinct RomFS per program 
     });
 
     CHECK(Core::FindSwitch2Program(patched, 0, 0) == EditionId);
+    CHECK_FALSE(NupContainer{patched}.UpdateSettingsTitleId());
 
     Loader::AppLoader_NUP loader{patched};
     u64 program_id{};

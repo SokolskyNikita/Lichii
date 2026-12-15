@@ -157,7 +157,15 @@ public:
     std::optional<std::size_t> FindBasePackage() const;
     /// Highest version among Update packages, if any.
     std::optional<std::size_t> FindBestUpdatePackage() const;
+    /// The title whose Add-Ons settings switch the updates off: the only base's, when it can
+    /// boot on its own and every update boots as the same program.
+    std::optional<u64> UpdateSettingsTitleId();
+    /// The update to boot: the newest one those settings leave on, as for .nx archives. A
+    /// container without such a title always boots its best update.
+    std::optional<std::size_t> FindEnabledUpdatePackage();
     std::optional<ProgramSelection> SelectProgram();
+    /// The program to boot with this update, or with none, over the base.
+    std::optional<ProgramSelection> SelectProgram(std::optional<std::size_t> update);
     /// Highest version of the selected Switch 2 program's marked upgrade pack, if any.
     std::optional<std::size_t> FindUpgradePack(u64 program_id);
 
@@ -231,6 +239,7 @@ private:
     std::vector<FileNode> files;
     std::vector<u32> children;
     std::vector<PackageInfo> packages;
+    std::optional<std::optional<u64>> update_settings_title_id;
 
     std::vector<VirtualDir> exefs_dir_cache;
     std::vector<VirtualDir> romfs_dir_cache;

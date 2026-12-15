@@ -90,6 +90,7 @@ private:
     std::vector<QList<QStandardItem*>> list_items;
     std::vector<QStandardItem*> update_items;
     bool show_installed_updates = true;
+    std::vector<u32> container_update_versions;
 
     Core::System& system;
 };
