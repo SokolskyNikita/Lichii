@@ -387,11 +387,14 @@ Id EmitStorageAtomicExchange32x2(EmitContext& ctx, const IR::Value& binding,
     return original;
 }
 
-Id EmitStorageAtomicAddF32(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
-                           Id value) {
+Id EmitStorageAtomicAddF32(EmitContext& ctx, IR::Inst* inst, const IR::Value& binding,
+                           const IR::Value& offset, Id value) {
     const Id ssbo{ctx.ssbos[binding.U32()].U32};
     const Id base_index{StorageIndex(ctx, offset, sizeof(u32))};
-    return ctx.OpFunctionCall(ctx.F32[1], ctx.f32_add_cas, base_index, value, ssbo);
+    // The subgroup form returns nothing useful: only for an add whose old value nobody reads.
+    const bool subgroup{ctx.f32_add_subgroup.value != 0 && !inst->HasUses()};
+    return ctx.OpFunctionCall(ctx.F32[1], subgroup ? ctx.f32_add_subgroup : ctx.f32_add_cas,
+                              base_index, value, ssbo);
 }
 
 Id EmitStorageAtomicAddF16x2(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,

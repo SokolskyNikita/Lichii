@@ -376,6 +376,10 @@ public:
     Id decrement_cas_shared{};
     Id decrement_cas_ssbo{};
     Id f32_add_cas{};
+    /// f32_add_cas for a result nobody reads, summed over the subgroup first; null when the host
+    /// can't or the program has no such add (SubgroupF32Add)
+    Id f32_add_subgroup{};
+    bool has_unread_storage_f32_add{};
     Id f16x2_add_cas{};
     Id f16x2_min_cas{};
     Id f16x2_max_cas{};

@@ -652,6 +652,10 @@ void RewriteOpcodes(std::vector<u32>& code, std::span<const std::pair<u32, spv::
                                             &std::pair<u32, spv::Op>::first)};
             if (it != rewrites.end()) {
                 code[offset] = (code[offset] & 0xFFFF0000u) | static_cast<u32>(it->second);
+                if (it->second == spv::Op::OpGroupNonUniformFAdd) {
+                    // Scope, group operation, value: the shuffle's value word is the operation.
+                    code[offset + 4] = static_cast<u32>(spv::GroupOperation::Reduce);
+                }
             }
         }
         offset += word_count;

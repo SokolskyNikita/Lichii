@@ -52,6 +52,10 @@ struct Profile {
     bool support_maximal_reconvergence{};
     bool support_quad_shuffles{};
     bool support_vote{};
+    /// Subgroup ballot and arithmetic operations (with support_vote: an atomic float add can be
+    /// summed over a subgroup first)
+    bool support_subgroup_ballot{};
+    bool support_subgroup_arithmetic{};
     bool support_shuffle_relative{};
     u32 supported_subgroup_stages{0x7F};
     bool support_viewport_index_layer_non_geometry{};

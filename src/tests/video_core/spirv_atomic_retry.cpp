@@ -33,9 +33,19 @@ std::vector<std::vector<u32>> Instructions(const std::vector<u32>& code, spv::Op
     return result;
 }
 
-std::vector<u32> EmitAtomicHelpers(bool native_half, bool explicit_shared) {
+std::vector<u32> EmitAtomicHelpers(bool native_half, bool explicit_shared,
+                                   bool subgroup_arithmetic = false, bool float_adds = false) {
     ObjectPool<IR::Inst> pool;
     IR::Block block{pool};
+    if (float_adds) {
+        // Two adds to storage buffer 0: the first one's old value feeds the second, which
+        // nobody reads.
+        const auto read = block.PrependNewInst(
+            block.end(), IR::Opcode::StorageAtomicAddF32,
+            {IR::Value{u32{0}}, IR::Value{u32{16}}, IR::Value{1.0f}});
+        block.PrependNewInst(block.end(), IR::Opcode::StorageAtomicAddF32,
+                             {IR::Value{u32{0}}, IR::Value{u32{20}}, IR::Value{&*read}});
+    }
     IR::Program program;
     program.stage = Stage::Compute;
     program.workgroup_size = {256, 1, 1};
@@ -66,11 +76,16 @@ std::vector<u32> EmitAtomicHelpers(bool native_half, bool explicit_shared) {
     profile.support_explicit_workgroup_layout = explicit_shared;
     profile.support_workgroup_layout_8bit_access = explicit_shared;
     profile.support_workgroup_layout_16bit_access = explicit_shared;
+    profile.support_vote = subgroup_arithmetic;
+    profile.support_subgroup_ballot = subgroup_arithmetic;
+    profile.support_subgroup_arithmetic = subgroup_arithmetic;
     auto code = Backend::SPIRV::EmitSPIRV(profile, program);
     if (const char* directory = std::getenv("EDEN_ATOMIC_TEST_OUTPUT")) {
         std::filesystem::create_directories(directory);
         const auto name = std::string{native_half ? "native-half" : "packed-half"} +
-                          (explicit_shared ? "-explicit" : "-implicit") + ".spv";
+                          (explicit_shared ? "-explicit" : "-implicit") +
+                          (subgroup_arithmetic ? "-subgroup" : "") + (float_adds ? "-adds" : "") +
+                          ".spv";
         std::ofstream file{std::filesystem::path{directory} / name, std::ios::binary};
         file.write(reinterpret_cast<const char*>(code.data()),
                    static_cast<std::streamsize>(code.size() * sizeof(u32)));
@@ -128,5 +143,84 @@ TEST_CASE("SPIR-V CAS retries use the exchange result as the next expected word"
                 }));
             }
         }
+    }
+}
+
+TEST_CASE("SPIR-V atomic float adds nobody reads are summed over the subgroup first",
+          "[video_core][spirv][atomic_retry]") {
+    const auto capability = [](const std::vector<u32>& code, spv::Capability wanted) {
+        return std::ranges::any_of(Instructions(code, spv::Op::OpCapability), [=](const auto& c) {
+            return c[0] == static_cast<u32>(wanted);
+        });
+    };
+    // The helper functions in the order they are defined, and the calls to each.
+    const auto calls_to = [](const std::vector<u32>& code, u32 function) {
+        return std::ranges::count_if(Instructions(code, spv::Op::OpFunctionCall),
+                                     [=](const auto& call) { return call[2] == function; });
+    };
+
+    SECTION("A host with subgroup vote, ballot and arithmetic") {
+        const auto code = EmitAtomicHelpers(false, false, true, true);
+        const auto sums = Instructions(code, spv::Op::OpGroupNonUniformFAdd);
+        REQUIRE(sums.size() == 1);
+        // Result type, result, scope, group operation, value.
+        REQUIRE(sums[0].size() == 5);
+        CHECK(sums[0][3] == static_cast<u32>(spv::GroupOperation::Reduce));
+        CHECK(Instructions(code, spv::Op::OpGroupNonUniformShuffleXor).empty());
+        CHECK(Instructions(code, spv::Op::OpGroupNonUniformAllEqual).size() == 1);
+        CHECK(Instructions(code, spv::Op::OpGroupNonUniformBallotFindLSB).size() == 1);
+        CHECK(capability(code, spv::Capability::GroupNonUniformArithmetic));
+        CHECK(capability(code, spv::Capability::GroupNonUniformVote));
+        CHECK(capability(code, spv::Capability::GroupNonUniformBallot));
+        // The sum is emitted as a shuffle and renamed: no shuffle is left to need the capability.
+        CHECK_FALSE(capability(code, spv::Capability::GroupNonUniformShuffle));
+        // The sum is the float add loop's operand where the subgroup adds to one word.
+        const u32 sum = sums[0][1];
+        const auto selects = Instructions(code, spv::Op::OpSelect);
+        const auto addend = std::ranges::find_if(
+            selects, [=](const auto& select) { return select[3] == sum; });
+        REQUIRE(addend != selects.end());
+        const auto calls = Instructions(code, spv::Op::OpFunctionCall);
+        const auto inner = std::ranges::find_if(
+            calls, [&](const auto& call) { return call.size() == 6 && call[4] == (*addend)[1]; });
+        REQUIRE(inner != calls.end());
+        const u32 loop = (*inner)[2];
+        // The add nobody reads calls the subgroup form, which calls the loop once itself; its
+        // value is the old word the other add returned, and that add calls the loop.
+        const auto outer = std::ranges::find_if(calls, [=](const auto& call) {
+            return call.size() == 6 && call[2] != loop && call[0] == (*inner)[0];
+        });
+        REQUIRE(outer != calls.end());
+        CHECK(calls_to(code, (*outer)[2]) == 1);
+        const auto read = std::ranges::find_if(
+            calls, [&](const auto& call) { return call[1] == (*outer)[4]; });
+        REQUIRE(read != calls.end());
+        CHECK((*read)[2] == loop);
+        CHECK(calls_to(code, loop) == 2);
+    }
+
+    SECTION("A host without them keeps the loop for every add") {
+        const auto code = EmitAtomicHelpers(false, false, false, true);
+        CHECK(Instructions(code, spv::Op::OpGroupNonUniformFAdd).empty());
+        CHECK(Instructions(code, spv::Op::OpGroupNonUniformShuffleXor).empty());
+        CHECK_FALSE(capability(code, spv::Capability::GroupNonUniformArithmetic));
+        // Both adds call the loop.
+        const auto calls = Instructions(code, spv::Op::OpFunctionCall);
+        const auto second = std::ranges::find_if(calls, [&](const auto& call) {
+            return call.size() == 6 && std::ranges::any_of(calls, [&](const auto& first) {
+                return first.size() == 6 && first[1] == call[4];
+            });
+        });
+        REQUIRE(second != calls.end());
+        const auto first = std::ranges::find_if(
+            calls, [&](const auto& call) { return call[1] == (*second)[4]; });
+        CHECK((*first)[2] == (*second)[2]);
+    }
+
+    SECTION("A program whose every float add is read keeps the loop and gains nothing") {
+        // The helper functions alone, no add in the program.
+        const auto code = EmitAtomicHelpers(false, false, true, false);
+        CHECK(Instructions(code, spv::Op::OpGroupNonUniformFAdd).empty());
+        CHECK_FALSE(capability(code, spv::Capability::GroupNonUniformArithmetic));
     }
 }

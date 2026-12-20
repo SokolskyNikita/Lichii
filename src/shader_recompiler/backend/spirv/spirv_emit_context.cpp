@@ -634,6 +634,49 @@ Id CasLoop(EmitContext& ctx, Operation operation, Id array_pointer, Id element_p
     return func;
 }
 
+// An atomic float add has no SPIR-V instruction, so it is a compare-exchange loop (CasLoop). GPUs
+// usually run the invocations of one subgroup in step, so they all read the same word and only
+// one exchange a round succeeds: a work group whose every invocation adds to the same words
+// (Ocarina of Time 1.0.0 sums its sky's spherical harmonics that way, 1,024 invocations into 12
+// words) then takes about as many rounds per subgroup as it has lanes. Here the subgroup's active
+// invocations that all add to one word add their values up, and the first of them writes the sum:
+// one exchange a subgroup, which is also what that game's later version does in its own shader.
+// Invocations adding to different words each run the loop as before.
+// What differs from the loop per invocation: the order of the adds, which was never defined (a
+// sum of only -0 values adds +0); the return value, zero and not the word's old value, so this is
+// only for an add nobody reads; and an invocation other than the first returns before its value
+// is in the word.
+Id SubgroupF32Add(EmitContext& ctx, Id cas_loop, Id array_pointer) {
+    const Id func_type{ctx.TypeFunction(ctx.F32[1], ctx.U32[1], ctx.F32[1], array_pointer)};
+    const Id func{ctx.OpFunction(ctx.F32[1], spv::FunctionControlMask::MaskNone, func_type)};
+    const Id index{ctx.OpFunctionParameter(ctx.U32[1])};
+    const Id value{ctx.OpFunctionParameter(ctx.F32[1])};
+    const Id base{ctx.OpFunctionParameter(array_pointer)};
+    const Id write_block{ctx.OpLabel()};
+    const Id merge_block{ctx.OpLabel()};
+    ctx.AddLabel();
+    const Id scope{ctx.Const(static_cast<u32>(spv::Scope::Subgroup))};
+    const Id same_word{ctx.OpGroupNonUniformAllEqual(ctx.U1, scope, index)};
+    // Sirit has no OpGroupNonUniformFAdd: a shuffle of the same shape, renamed by RewriteOpcodes.
+    const Id sum{ctx.OpGroupNonUniformShuffleXor(ctx.F32[1], scope, value, value)};
+    ctx.opcode_rewrites.emplace_back(sum.value, spv::Op::OpGroupNonUniformFAdd);
+    const Id active{ctx.OpGroupNonUniformBallot(ctx.U32[4], scope, ctx.true_value)};
+    const Id first{ctx.OpGroupNonUniformBallotFindLSB(ctx.U32[1], scope, active)};
+    const Id lane{ctx.OpLoad(ctx.U32[1], ctx.subgroup_local_invocation_id)};
+    const Id is_first{ctx.OpIEqual(ctx.U1, lane, first)};
+    const Id addend{ctx.OpSelect(ctx.F32[1], same_word, sum, value)};
+    const Id writes{ctx.OpLogicalOr(ctx.U1, ctx.OpLogicalNot(ctx.U1, same_word), is_first)};
+    ctx.OpSelectionMerge(merge_block, spv::SelectionControlMask::MaskNone);
+    ctx.OpBranchConditional(writes, write_block, merge_block);
+    ctx.AddLabel(write_block);
+    ctx.OpFunctionCall(ctx.F32[1], cas_loop, index, addend, base);
+    ctx.OpBranch(merge_block);
+    ctx.AddLabel(merge_block);
+    ctx.OpReturnValue(ctx.f32_zero_value);
+    ctx.OpFunctionEnd();
+    return func;
+}
+
 template <typename Desc>
 std::string NameOf(Stage stage, const Desc& desc, std::string_view prefix) {
     if (desc.count > 1) {
@@ -692,6 +735,11 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
     DefineBarrierVoteFunctions(program);
     DefineConstantBuffers(program.info, uniform_binding);
     DefineConstantBufferIndirectFunctions(program.info);
+    has_unread_storage_f32_add = std::ranges::any_of(program.blocks, [](const IR::Block* block) {
+        return std::ranges::any_of(block->Instructions(), [](const IR::Inst& inst) {
+            return inst.GetOpcode() == IR::Opcode::StorageAtomicAddF32 && !inst.HasUses();
+        });
+    });
     DefineStorageBuffers(program.info, storage_binding);
     DefineTextureBuffers(program.info, texture_binding);
     DefineImageBuffers(program.info, image_binding);
@@ -2111,6 +2159,20 @@ void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
     if (info.uses_atomic_f32_add) {
         f32_add_cas = CasLoop(*this, Operation::FPAdd, storage_types.U32.array,
                               storage_types.U32.element, F32[1], spv::Scope::Device);
+        // Compute only: in a fragment shader helper invocations count as active.
+        if (stage == Stage::Compute && has_unread_storage_f32_add && SupportsSubgroups() &&
+            profile.support_vote && profile.support_subgroup_ballot &&
+            profile.support_subgroup_arithmetic) {
+            AddCapability(spv::Capability::GroupNonUniform);
+            AddCapability(spv::Capability::GroupNonUniformVote);
+            AddCapability(spv::Capability::GroupNonUniformBallot);
+            AddCapability(spv::Capability::GroupNonUniformArithmetic);
+            if (subgroup_local_invocation_id.value == 0) {
+                subgroup_local_invocation_id =
+                    DefineInput(*this, U32[1], false, spv::BuiltIn::SubgroupLocalInvocationId);
+            }
+            f32_add_subgroup = SubgroupF32Add(*this, f32_add_cas, storage_types.U32.array);
+        }
     }
     if (info.uses_atomic_f16x2_add) {
         f16x2_add_cas = CasLoop(*this, Operation::FPAdd, storage_types.U32.array,
