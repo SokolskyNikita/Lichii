@@ -81,6 +81,13 @@ struct BuiltinPatchState {
     size_t size;
 };
 
+// A built-in's records and state for another build of its module.
+struct BuiltinPatchBuild {
+    std::string_view build_id;
+    std::span<const BuiltinPatchRecord> records;
+    std::span<const BuiltinPatchState> states{};
+};
+
 struct BuiltinPatch {
     std::string_view name;
     u64 title_id;
@@ -90,6 +97,9 @@ struct BuiltinPatch {
     // Zero-initialized BSS ranges the routines keep their state in.
     std::span<const BuiltinPatchState> states{};
     std::span<const BuiltinPatchHook> hooks{};
+    // The same patch for other builds of the module (another version of the game). The add-on
+    // keeps one name and one switch; hooks belong to build_id only.
+    std::span<const BuiltinPatchBuild> other_builds{};
     // Another built-in this one contains; it is skipped once this one is applied.
     std::string_view replaces{};
     std::string_view requires_patch{};
@@ -861,6 +871,58 @@ constexpr std::array TEXTURE_COMPACTION_RECORDS{
 };
 constexpr std::array TEXTURE_COMPACTION_STATE{BuiltinPatchState{0x4E9D200, 16}};
 
+// Ocarina of Time 1.0.0 (the base game, main 33FA6C2C...): the same code at other addresses. Its
+// executable padding is main+0x3BE6850..0x3BE7000 and its BSS ends at main+0x4E30000. The routines
+// go to main+0x3BE6E00 and their state to main+0x4E2FE00, which keeps 1.1.1's offset within its
+// page, so only the calls and each routine's adrp differ.
+constexpr std::string_view OCARINA_BASE_BUILD_ID = "33FA6C2C23848282A77E8B88A0A93F4887C55920";
+
+template <size_t N>
+constexpr std::array<u8, N> WithWord(std::array<u8, N> bytes, size_t offset,
+                                     std::array<u8, 4> word) {
+    std::ranges::copy(word, bytes.begin() + offset);
+    return bytes;
+}
+
+// tbz w8, #0, main+0x7E8754 -> b main+0x7E8754. The fixed scale is 1.0 of what 1.0.0 renders at
+// most: 2134x1200 docked, 1600x900 handheld.
+constexpr std::array<u8, 4> MAX_RESOLUTION_BASE_ORIGINAL{0x28, 0x42, 0x00, 0x36};
+constexpr std::array<u8, 4> MAX_RESOLUTION_BASE_BRANCH{0x11, 0x02, 0x00, 0x14};
+constexpr std::array MAX_RESOLUTION_BASE_RECORDS{
+    BuiltinPatchRecord{0x7E7F10, MAX_RESOLUTION_BASE_BRANCH, MAX_RESOLUTION_BASE_ORIGINAL},
+};
+constexpr std::array MAX_RESOLUTION_OTHER_BUILDS{
+    BuiltinPatchBuild{OCARINA_BASE_BUILD_ID, MAX_RESOLUTION_BASE_RECORDS},
+};
+
+constexpr std::array<u8, 4> TEXTURE_POOL_BASE_CALL{0xCD, 0x5B, 0xC1, 0x94}; // bl main+0x3BE6EC0
+constexpr std::array TEXTURE_POOL_BASE_RECORDS{
+    BuiltinPatchRecord{0xB8FF8C, TEXTURE_POOL_BASE_CALL, TEXTURE_POOL_ORIGINAL},
+    BuiltinPatchRecord{0x3BE6EC0, TEXTURE_POOL_ROUTINE, {}, true},
+};
+constexpr std::array TEXTURE_POOL_OTHER_BUILDS{
+    BuiltinPatchBuild{OCARINA_BASE_BUILD_ID, TEXTURE_POOL_BASE_RECORDS},
+};
+
+constexpr std::array<u8, 4> DYNAMIC_FPS_BASE_CALL{0xFE, 0xC4, 0xD4, 0x94}; // bl main+0x3BE6E00
+constexpr std::array<u8, 4> WATER_STEPS_BASE_CALL{0x36, 0x6F, 0xED, 0x94}; // bl main+0x3BE6F00
+// adrp x10 (the timer) and adrp x9 (the water remainders) to main+0x4E2F000.
+constexpr auto DYNAMIC_FPS_BASE_ROUTINE =
+    WithWord(DYNAMIC_FPS_ROUTINE, 0x04, {0x4A, 0x92, 0x00, 0xB0});
+constexpr auto WATER_STEPS_BASE_ROUTINE =
+    WithWord(WATER_STEPS_ROUTINE, 0x10, {0x49, 0x92, 0x00, 0xB0});
+constexpr std::array DYNAMIC_FPS_BASE_RECORDS{
+    BuiltinPatchRecord{0x6B5A08, DYNAMIC_FPS_BASE_CALL, DYNAMIC_FPS_ORIGINAL},
+    BuiltinPatchRecord{0x3BE6E00, DYNAMIC_FPS_BASE_ROUTINE, {}, true},
+    BuiltinPatchRecord{0x8B228, WATER_STEPS_BASE_CALL, WATER_STEPS_ORIGINAL},
+    BuiltinPatchRecord{0x8B22C, WATER_MUL_NOP, WATER_MUL_ORIGINAL},
+    BuiltinPatchRecord{0x3BE6F00, WATER_STEPS_BASE_ROUTINE, {}, true},
+};
+constexpr std::array DYNAMIC_FPS_BASE_STATES{BuiltinPatchState{0x4E2FE00, 0x98}};
+constexpr std::array DYNAMIC_FPS_OTHER_BUILDS{
+    BuiltinPatchBuild{OCARINA_BASE_BUILD_ID, DYNAMIC_FPS_BASE_RECORDS, DYNAMIC_FPS_BASE_STATES},
+};
+
 constexpr std::array BUILTIN_PATCHES{
     // Ocarina of Time takes its "dynamic resolution disabled" path, so the 3D renders at full scale
     // instead of following the GPU-time controller down to its 480p floor.
@@ -870,11 +932,12 @@ constexpr std::array BUILTIN_PATCHES{
         .module = "main",
         .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
         .records = MAX_RESOLUTION_RECORDS,
+        .other_builds = MAX_RESOLUTION_OTHER_BUILDS,
         .off_by_default = MAX_RESOLUTION_OFF_BY_DEFAULT,
         .description = "Renders the 3D at a fixed 2560x1440 docked (1920x1080 handheld) instead "
-                       "of the game's dynamic resolution, which tops out at 1920x1080 docked. Off "
-                       "by default on macOS, where most GPUs can't keep up at 1440p. Restart the "
-                       "game to apply.",
+                       "of the game's dynamic resolution, which tops out at 1920x1080 docked. Game "
+                       "1.0.0 renders 2134x1200 (1600x900). Off by default on macOS, where most "
+                       "GPUs can't keep up at 1440p. Restart the game to apply.",
     },
     // With Max Resolution the guard house outgrows the initial pool and dereferences a null
     // allocation.
@@ -884,6 +947,7 @@ constexpr std::array BUILTIN_PATCHES{
         .module = "main",
         .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
         .records = TEXTURE_POOL_RECORDS,
+        .other_builds = TEXTURE_POOL_OTHER_BUILDS,
     },
     // Dark's routine with a tail that also lowers the step above 60 fps, so the game keeps real
     // speed at any frame rate limit (Settings frame_rate_limit).
@@ -912,6 +976,7 @@ constexpr std::array BUILTIN_PATCHES{
         .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
         .records = DYNAMIC_FPS_RECORDS,
         .states = DYNAMIC_FPS_STATES,
+        .other_builds = DYNAMIC_FPS_OTHER_BUILDS,
     },
     BuiltinPatch{
         .name = "OoT day/night clock (FPS Unlock)",
@@ -1068,6 +1133,33 @@ bool IsBuiltinEnabled(const BuiltinPatch& patch, std::span<const std::string> di
     return std::ranges::find(disabled, patch.name) == disabled.end();
 }
 
+struct BuiltinPatchCode {
+    std::span<const BuiltinPatchRecord> records;
+    std::span<const BuiltinPatchState> states;
+    std::span<const BuiltinPatchHook> hooks;
+};
+
+// What a built-in writes into a build of its module, if anything. PatchNSO's build id has its
+// trailing zeros cut, the table's are whole.
+std::optional<BuiltinPatchCode> BuiltinCodeFor(const BuiltinPatch& patch,
+                                               std::string_view build_id) {
+    const auto same = [build_id](std::string_view id) {
+        const auto trim = [](std::string_view text) {
+            return text.substr(0, text.find_last_not_of('0') + 1);
+        };
+        return trim(id) == trim(build_id);
+    };
+    if (same(patch.build_id)) {
+        return BuiltinPatchCode{patch.records, patch.states, patch.hooks};
+    }
+    for (const auto& other : patch.other_builds) {
+        if (same(other.build_id)) {
+            return BuiltinPatchCode{other.records, other.states, {}};
+        }
+    }
+    return std::nullopt;
+}
+
 } // Anonymous namespace
 
 std::string EnabledAddonKey(std::string_view name) {
@@ -1193,7 +1285,7 @@ LICHII_NO_INLINE std::optional<u64> GetParentApplicationId(const ContentProvider
 std::vector<BuiltinCheatOverlap> FindBuiltinCheatOverlaps(
     u64 title_id, std::span<const std::string_view> applied_patches,
     std::span<const Core::Memory::CheatEntry> cheats,
-    std::span<const InstalledBuiltinHook> installed_hooks) {
+    std::span<const InstalledBuiltinHook> installed_hooks, std::string_view build_id) {
     const auto stores =
         Core::Memory::DmntCheatVm::MainStaticStores({cheats.begin(), cheats.end()});
     std::vector<BuiltinCheatOverlap> overlaps;
@@ -1225,6 +1317,11 @@ std::vector<BuiltinCheatOverlap> FindBuiltinCheatOverlaps(
                 std::ranges::find(applied_patches, patch.name) == applied_patches.end()) {
                 continue;
             }
+            // An empty build id stands for the build each patch was written for.
+            const auto code = BuiltinCodeFor(patch, build_id.empty() ? patch.build_id : build_id);
+            if (!code) {
+                continue;
+            }
             const auto check = [&](u64 begin, u64 end, bool state) {
                 for (const auto& [cheat_begin, cheat_end] : merged) {
                     if (cheat_begin < end && begin < cheat_end) {
@@ -1233,10 +1330,10 @@ std::vector<BuiltinCheatOverlap> FindBuiltinCheatOverlaps(
                     }
                 }
             };
-            for (const auto& record : patch.records) {
+            for (const auto& record : code->records) {
                 check(record.module_offset, record.module_offset + record.bytes.size(), false);
             }
-            for (const auto& state : patch.states) {
+            for (const auto& state : code->states) {
                 check(state.offset, state.offset + state.size, true);
             }
             for (const auto& hook : installed_hooks) {
@@ -1255,7 +1352,7 @@ std::vector<BuiltinCheatOverlap> FindBuiltinCheatOverlaps(
 std::vector<BuiltinCheatOverlap> FindBuiltinCheatOverlaps(
     u64 title_id, std::span<const std::string_view> applied_patches,
     std::span<const Core::Memory::CheatEntry> cheats) {
-    return FindBuiltinCheatOverlaps(title_id, applied_patches, cheats, {});
+    return FindBuiltinCheatOverlaps(title_id, applied_patches, cheats, {}, {});
 }
 
 PatchManager::PatchManager(u64 title_id_,
@@ -1593,7 +1690,8 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
                 continue;
             }
         }
-        if (patch.build_id != build_id) {
+        const auto code = BuiltinCodeFor(patch, build_id);
+        if (!code) {
             LOG_INFO(Loader, "    - Skipping \"{}\": build id {} is not {}", patch.name, build_id,
                      patch.build_id);
             continue;
@@ -1604,7 +1702,7 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
                    size <= data.size() - sizeof(Loader::NSOHeader) - offset;
         };
         bool apply = true;
-        for (const auto& state : patch.states) {
+        for (const auto& state : code->states) {
             const auto& data = header.segments[2];
             const u64 bss_start = u64{data.location} + data.size;
             const u64 bss_end = bss_start + data.bss_size;
@@ -1631,7 +1729,7 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
         if (!apply) {
             continue;
         }
-        for (const auto& record : patch.records) {
+        for (const auto& record : code->records) {
             if (!fits(nso, record.module_offset, record.bytes.size()) ||
                 !fits(out, record.module_offset, record.bytes.size()) ||
                 !fits(nso, record.module_offset, record.original.size())) {
@@ -1676,19 +1774,20 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
         }
         if (!patch.requires_patch.empty() || patch.skip_on_cheat_overlap) {
             const auto overlaps =
-                FindBuiltinCheatOverlaps(title_id, std::span{&patch.name, 1}, load_cheats());
+                FindBuiltinCheatOverlaps(title_id, std::span{&patch.name, 1}, load_cheats(), {},
+                                         build_id);
             if (!overlaps.empty()) {
                 LOG_INFO(Loader, "    - Skipping \"{}\": cheat \"{}\" overlaps the patch",
                          patch.name, overlaps.front().cheat);
                 continue;
             }
         }
-        for (const auto& record : patch.records) {
+        for (const auto& record : code->records) {
             std::memcpy(out.data() + sizeof(Loader::NSOHeader) + record.module_offset,
                         record.bytes.data(), record.bytes.size());
         }
         size_t hooks_left_out = 0;
-        for (const auto& hook : patch.hooks) {
+        for (const auto& hook : code->hooks) {
             const auto& text = header.segments[0];
             const u64 text_end = u64{text.location} + text.size;
             const u64 executable_end = (text_end + 0xFFF) & ~u64{0xFFF};
@@ -1748,7 +1847,7 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
                      site);
         }
         LOG_INFO(Loader, "    - Applying built-in patch \"{}\" ({} records) to {}", patch.name,
-                 patch.records.size(), name);
+                 code->records.size(), name);
         applied.push_back(patch.name);
         if (!patch.replaces.empty()) {
             replaced.push_back(patch.replaces);
@@ -1771,7 +1870,8 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
 
     if (!applied.empty()) {
         for (const auto& overlap :
-             FindBuiltinCheatOverlaps(title_id, applied, load_cheats(), installed_hooks)) {
+             FindBuiltinCheatOverlaps(title_id, applied, load_cheats(), installed_hooks,
+                                      build_id)) {
             LOG_WARNING(Loader,
                         "Cheat \"{}\" writes {}+{:#x}..{:#x}, which built-in patch \"{}\" uses "
                         "for its {} at {}+{:#x}..{:#x}. The cheat still runs and overwrites it; "
@@ -1797,7 +1897,8 @@ bool PatchManager::HasNSOPatch(const BuildID& build_id_, std::string_view name) 
     LOG_INFO(Loader, "Querying NSO patch existence for build_id={}, name={}", build_id, name);
 
     if (std::ranges::any_of(BUILTIN_PATCHES, [&](const BuiltinPatch& patch) {
-            if (patch.title_id != title_id || patch.module != name || patch.build_id != build_id) {
+            if (patch.title_id != title_id || patch.module != name ||
+                !BuiltinCodeFor(patch, build_id)) {
                 return false;
             }
             return !patch.off_by_default || IsBuiltinEnabled(patch, GetDisabledAddons());

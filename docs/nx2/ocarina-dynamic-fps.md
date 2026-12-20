@@ -2,12 +2,40 @@
 
 `Dynamic FPS by Dark (built-in)` is a game Add-On, enabled by default for Ocarina.
 It targets title `0400486024DEC000`, module `main`, build ID
-`E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348` only. Max Resolution remains a
+`E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348` (game 1.1.1), and the base game 1.0.0 at its own
+addresses ([Game 1.0.0](#game-100)). Max Resolution remains a
 separate Add-On, on by default except on macOS: most Macs' GPUs can't hold its
 2560x1440 docked render, so there the game keeps its own 1920x1080 until it is
 turned on. Either can be turned on or off independently in Add-Ons; the
 existing disabled-add-on configuration persists that choice (a disabled
 default-on add-on is stored by name, an enabled default-off one as `+<name>`).
+
+## Game 1.0.0
+
+The base game's `main` (build ID `33FA6C2C23848282A77E8B88A0A93F4887C55920`) has the same code at
+other addresses, so Dynamic FPS, Max Resolution and Texture Pool x2 each carry a second set of
+records for it (`BuiltinPatch::other_builds`) under the same name and Add-Ons switch. FPS Unlock
+and its fixes are 1.1.1 only, so on 1.0.0 Dynamic FPS is what applies.
+
+| | 1.1.1 | 1.0.0 |
+|---|---|---|
+| Frame step `fdiv s8, s1, s0` | `0x6E6CC4` | `0x6B5A08` |
+| Water pass count `fcvtzs w9, s0`, `mul w8, w8, w9` | `0x475F8`, `0x4760C` | `0x8B228`, `0x8B22C` |
+| Dynamic resolution `tbz w8, #0` | `0x805BD0` | `0x7E7F10` |
+| Texture pool `stp x8, x9, [sp, #0x10]` | `0xC2A36C` | `0xB8FF8C` |
+| Text end, read-only data start | `0x3C461D0`, `0x3C47000` | `0x3BE6850`, `0x3BE7000` |
+| BSS end | `0x4EA0000` | `0x4E30000` |
+| Dynamic FPS, Texture Pool, water routines | `0x3C46200`, `0x3C462C0`, `0x3C46300` | `0x3BE6E00`, `0x3BE6EC0`, `0x3BE6F00` |
+| State | `0x4E9FE00` | `0x4E2FE00` |
+
+The routines are 1.1.1's byte for byte except each `adrp` to the state. The hooked instructions
+and the values they use are the same in both builds (the code around them differs only in
+unrelated loads and register choice), and the registers the routines use (x9-x14, s0-s3) are
+written before they are read again after each one. In 1.0.0's padding KaeGae Core uses
+`0x3BE6900..0x3BE6A00` and sloperinaGZ `0x3BE6A00..0x3BE6D50`.
+
+With Max Resolution, 1.0.0 renders 2134x1200 docked and 1600x900 handheld, 5/6 of the output
+size. That is its fixed scale of 1.0; a larger scale gave the same sizes.
 
 ## Credit and source
 

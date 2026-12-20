@@ -1864,3 +1864,120 @@ TEST_CASE("Host redirect mods load only while the redirect is on", "[patch_manag
     REQUIRE(PatchMain(context, TestBuildId, NopInstruction, "main", OtherTitleId) ==
             BranchInstruction);
 }
+
+namespace {
+
+// Ocarina of Time 1.0.0, the base game.
+constexpr FileSys::PatchManager::BuildID OcarinaBaseBuildId{
+    0x33, 0xFA, 0x6C, 0x2C, 0x23, 0x84, 0x82, 0x82, 0xA7, 0x7E,
+    0x8B, 0x88, 0xA0, 0xA9, 0x3F, 0x48, 0x87, 0xC5, 0x59, 0x20,
+};
+constexpr size_t BaseMaxResolutionOffset = sizeof(Loader::NSOHeader) + 0x7E7F10;
+constexpr u32 BaseTbzInstruction = 0x36004228;    // tbz w8, #0, main+0x7E8754
+constexpr u32 BaseBranchInstruction = 0x14000211; // b main+0x7E8754
+constexpr size_t BasePoolCallOffset = sizeof(Loader::NSOHeader) + 0xB8FF8C;
+constexpr size_t BasePoolRoutineOffset = sizeof(Loader::NSOHeader) + 0x3BE6EC0;
+constexpr u32 PoolStpInstruction = 0xA90127E8;
+constexpr u32 BasePoolCallInstruction = 0x94C15BCD; // bl main+0x3BE6EC0
+constexpr size_t BaseDynamicCallOffset = sizeof(Loader::NSOHeader) + 0x6B5A08;
+constexpr size_t BaseDynamicRoutineOffset = sizeof(Loader::NSOHeader) + 0x3BE6E00;
+constexpr size_t BaseDynamicStateOffset = sizeof(Loader::NSOHeader) + 0x4E2FE00;
+constexpr u32 BaseDynamicCallInstruction = 0x94D4C4FE; // bl main+0x3BE6E00
+constexpr u32 BaseDynamicAdrp = 0xB000924A;            // adrp x10, main+0x4E2F000
+constexpr size_t BaseWaterHookOffset = sizeof(Loader::NSOHeader) + 0x8B228;
+constexpr size_t BaseWaterMulOffset = sizeof(Loader::NSOHeader) + 0x8B22C;
+constexpr size_t BaseWaterRoutineOffset = sizeof(Loader::NSOHeader) + 0x3BE6F00;
+constexpr u32 BaseWaterCallInstruction = 0x94ED6F36; // bl main+0x3BE6F00
+constexpr u32 BaseWaterAdrp = 0xB0009249;            // adrp x9, main+0x4E2F000
+
+// 1.0.0's main with its segment layout and the words the built-ins replace.
+std::vector<u8> MakeBaseMain() {
+    std::vector<u8> nso(BaseDynamicStateOffset + DynamicStateSize);
+    Loader::NSOHeader header{};
+    header.magic = Common::MakeMagic('N', 'S', 'O', '0');
+    header.build_id = OcarinaBaseBuildId;
+    header.segments[0].size = 0x3BE6850;
+    header.segments[1].location = 0x3BE7000;
+    header.segments[1].size = 0xC01254;
+    header.segments[2].location = 0x47E9000;
+    header.segments[2].size = 0x4EDCA0;
+    header.segments[2].bss_size = 0x159360;
+    std::memcpy(nso.data(), &header, sizeof(header));
+    std::memcpy(nso.data() + BaseMaxResolutionOffset, &BaseTbzInstruction, sizeof(u32));
+    std::memcpy(nso.data() + BasePoolCallOffset, &PoolStpInstruction, sizeof(u32));
+    std::memcpy(nso.data() + BaseDynamicCallOffset, &DynamicOriginalInstruction, sizeof(u32));
+    std::memcpy(nso.data() + BaseWaterHookOffset, &WaterOriginalInstruction, sizeof(u32));
+    std::memcpy(nso.data() + BaseWaterMulOffset, &WaterMulOriginalInstruction, sizeof(u32));
+    return nso;
+}
+
+} // Anonymous namespace
+
+TEST_CASE("Ocarina 1.0.0 gets Max Resolution, Texture Pool x2 and Dynamic FPS at its addresses",
+          "[patch_manager]") {
+    PatchManagerTestContext context;
+    const auto manager = context.Manager();
+    Settings::values.disabled_addons[OcarinaTitleId] = {FileSys::EnabledAddonKey(MaxResolution)};
+    auto nso = MakeBaseMain();
+    const auto hex = [](const std::vector<u8>& data, size_t offset, size_t size) {
+        return Common::HexToString(std::span{data}.subspan(offset, size));
+    };
+
+    SECTION("All three apply, and FPS Unlock does not") {
+        // The build id ends in a zero, which PatchNSO cuts before it compares.
+        REQUIRE(manager.HasNSOPatch(OcarinaBaseBuildId, "main"));
+        const auto patched = manager.PatchNSO(nso, "main");
+        REQUIRE(WordAt(patched, BaseMaxResolutionOffset) == BaseBranchInstruction);
+        REQUIRE(WordAt(patched, BasePoolCallOffset) == BasePoolCallInstruction);
+        REQUIRE(hex(patched, BasePoolRoutineOffset, 12) == "08F97FD3E82701A9C0035FD6");
+        REQUIRE(WordAt(patched, BaseDynamicCallOffset) == BaseDynamicCallInstruction);
+        REQUIRE(WordAt(patched, BaseWaterHookOffset) == BaseWaterCallInstruction);
+        REQUIRE(WordAt(patched, BaseWaterMulOffset) == NopInstruction);
+
+        // Both routines are 1.1.1's but for the adrp to the state.
+        auto update = MakeDynamicMain();
+        Settings::values.disabled_addons[OcarinaTitleId] = {std::string{FpsUnlock}};
+        const auto update_patched = manager.PatchNSO(update, "main");
+        REQUIRE(WordAt(patched, BaseDynamicRoutineOffset + 4) == BaseDynamicAdrp);
+        REQUIRE(hex(patched, BaseDynamicRoutineOffset, 4) ==
+                hex(update_patched, DynamicRoutineOffset, 4));
+        REQUIRE(hex(patched, BaseDynamicRoutineOffset + 8, DynamicRoutineSize - 8) ==
+                hex(update_patched, DynamicRoutineOffset + 8, DynamicRoutineSize - 8));
+        REQUIRE(WordAt(patched, BaseWaterRoutineOffset + 0x10) == BaseWaterAdrp);
+        REQUIRE(hex(patched, BaseWaterRoutineOffset, 0x10) == WaterRoutine.substr(0, 0x20));
+        REQUIRE(hex(patched, BaseWaterRoutineOffset + 0x14, WaterRoutineSize - 0x14) ==
+                WaterRoutine.substr(0x28));
+        // Nothing of 1.1.1's, FPS Unlock's sound gate included.
+        REQUIRE(WordAt(patched, SoundEntryOffset) == 0);
+        REQUIRE(WordAt(patched, SoundGateOffset) == 0);
+        REQUIRE(WordAt(patched, PatchOffset) == 0);
+        REQUIRE(WordAt(patched, DynamicCallOffset) == 0);
+        REQUIRE(WordAt(patched, DynamicRoutineOffset) == 0);
+    }
+
+    SECTION("An unexpected word leaves that patch out as a whole") {
+        std::memcpy(nso.data() + BaseWaterMulOffset, &NopInstruction, sizeof(u32));
+        const auto patched = manager.PatchNSO(nso, "main");
+        REQUIRE(WordAt(patched, BaseDynamicCallOffset) == DynamicOriginalInstruction);
+        REQUIRE(WordAt(patched, BaseDynamicRoutineOffset) == 0);
+        REQUIRE(WordAt(patched, BaseWaterHookOffset) == WaterOriginalInstruction);
+        REQUIRE(WordAt(patched, BaseMaxResolutionOffset) == BaseBranchInstruction);
+    }
+
+    SECTION("State that is not zero leaves Dynamic FPS out") {
+        nso[BaseDynamicStateOffset + 8] = 1;
+        const auto patched = manager.PatchNSO(nso, "main");
+        REQUIRE(WordAt(patched, BaseDynamicCallOffset) == DynamicOriginalInstruction);
+        REQUIRE(WordAt(patched, BasePoolCallOffset) == BasePoolCallInstruction);
+    }
+
+    SECTION("Each add-on keeps one row and one switch") {
+        const auto patches = manager.GetPatches();
+        REQUIRE(std::ranges::count(patches, DynamicFps, &FileSys::Patch::name) == 1);
+        REQUIRE(std::ranges::count(patches, MaxResolution, &FileSys::Patch::name) == 1);
+        Settings::values.disabled_addons[OcarinaTitleId] = {std::string{DynamicFps}};
+        const auto patched = manager.PatchNSO(nso, "main");
+        REQUIRE(WordAt(patched, BaseDynamicCallOffset) == DynamicOriginalInstruction);
+        REQUIRE(WordAt(patched, BasePoolCallOffset) == BasePoolCallInstruction);
+    }
+}
